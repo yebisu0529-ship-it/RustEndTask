@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [string]$Version = 'latest',
     [string]$Repo = 'yebisu0529-ship-it/RustEndTask',
