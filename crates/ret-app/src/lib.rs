@@ -1,0 +1,187 @@
+pub mod cli;
+pub mod error;
+pub mod hook;
+pub mod host;
+pub mod i18n_win;
+pub mod install;
+pub mod killer;
+pub mod overlay_ui;
+pub mod reg;
+pub mod win_probe;
+
+use std::process::ExitCode;
+
+use clap::Parser;
+use ret_core::i18n::Language;
+use ret_core::paths::install_root;
+use serde::Serialize;
+
+use crate::cli::{Cli, Commands};
+use crate::error::{CliError, CliResult};
+use crate::i18n_win::{detect_windows_ui_language, query_preferred_ui_languages};
+use crate::install::{is_in_user_path, is_startup_enabled};
+use crate::overlay_ui::detect_system_dark_mode;
+
+#[derive(Debug, Serialize)]
+struct I18nReport {
+    language_tag: String,
+    preferred_ui_languages: Vec<String>,
+    default_ui_lang_id: String,
+    strings: ret_core::i18n::Strings,
+}
+
+#[derive(Debug, Serialize)]
+struct DoctorReport {
+    install_root: String,
+    installed: bool,
+    host_status: host::HostStatusReport,
+    dark_mode: bool,
+    startup_registered: bool,
+    in_user_path: bool,
+    preferred_ui_languages: Vec<String>,
+    default_ui_lang_id: String,
+}
+
+pub fn run_cli() -> CliResult<ExitCode> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Install(args) => {
+            let report = install::install(&args)?;
+            let lang = detect_windows_ui_language();
+            println!("{}", lang.strings().install_done);
+            println!(
+                "root={} started={} startup={} path={}",
+                report.root.display(),
+                report.started,
+                report.startup_registered,
+                report.path_updated
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Uninstall => {
+            let report = install::uninstall()?;
+            println!(
+                "uninstalled root={} removed_files={} startup_removed={} path_removed={}",
+                report.root.display(),
+                report.removed_files,
+                report.startup_removed,
+                report.path_removed
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Start => {
+            host::start_default()?;
+            println!("ret-host started");
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Stop => {
+            let stopped = host::stop_with_timeout(std::time::Duration::from_secs(4))?;
+            println!(
+                "{}",
+                if stopped {
+                    "ret-host stopped"
+                } else {
+                    "ret-host was not running"
+                }
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Status(args) => {
+            let report = host::status_report();
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "state={:?} ready={} lang={} label=\"{}\"",
+                    report.state, report.ready, report.language_tag, report.end_task_label
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Run => host::run(),
+        Commands::Kill(args) => {
+            let outcome = killer::kill_pids(&args.pids, args.tree, !args.no_uac)?;
+            if !args.silent {
+                if args.json {
+                    println!("{}", serde_json::to_string_pretty(&outcome)?);
+                } else {
+                    println!(
+                        "terminated={:?} access_denied={:?} skipped_protected={:?} uac={}",
+                        outcome.terminated,
+                        outcome.access_denied,
+                        outcome.skipped_protected,
+                        outcome.escalated_via_uac
+                    );
+                }
+            }
+            let any_action = !outcome.terminated.is_empty() || outcome.escalated_via_uac;
+            if !any_action && !outcome.skipped_protected.is_empty() {
+                return Err(CliError::new(format!(
+                    "refused to terminate protected process(es): {:?}",
+                    outcome.skipped_protected
+                )));
+            }
+            if !any_action && !outcome.access_denied.is_empty() {
+                return Err(CliError::new(format!(
+                    "access denied terminating process(es): {:?}",
+                    outcome.access_denied
+                )));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::I18n(args) => {
+            let (preferred, lang_id) = query_preferred_ui_languages();
+            let lang = match args.lang.as_deref() {
+                Some(tag) => Language::from_tag(tag)
+                    .ok_or_else(|| CliError::new(format!("unsupported language tag: {tag}")))?,
+                None => detect_windows_ui_language(),
+            };
+            let report = I18nReport {
+                language_tag: lang.tag().to_string(),
+                preferred_ui_languages: preferred,
+                default_ui_lang_id: format!("0x{lang_id:04X}"),
+                strings: *lang.strings(),
+            };
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "lang={} end_task=\"{}\" tooltip=\"{}\"",
+                    report.language_tag, report.strings.end_task, report.strings.tray_tooltip
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Doctor(args) => {
+            let root = install_root();
+            let bin_dir = root.join("bin");
+            let installed = bin_dir.join("ret.exe").is_file() && bin_dir.join("ret-host.exe").is_file();
+            let (preferred, lang_id) = query_preferred_ui_languages();
+            let report = DoctorReport {
+                install_root: root.display().to_string(),
+                installed,
+                host_status: host::status_report(),
+                dark_mode: detect_system_dark_mode(),
+                startup_registered: is_startup_enabled().unwrap_or(false),
+                in_user_path: is_in_user_path(&bin_dir).unwrap_or(false),
+                preferred_ui_languages: preferred,
+                default_ui_lang_id: format!("0x{lang_id:04X}"),
+            };
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "installed={} state={:?} lang={} label=\"{}\" dark={} startup={} path={}",
+                    report.installed,
+                    report.host_status.state,
+                    report.host_status.language_tag,
+                    report.host_status.end_task_label,
+                    report.dark_mode,
+                    report.startup_registered,
+                    report.in_user_path
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}

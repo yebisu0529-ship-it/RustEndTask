@@ -1,0 +1,309 @@
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+static HOST_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn ret_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_ret")
+}
+
+fn ret_host_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_ret-host")
+}
+
+struct HostStopGuard;
+
+impl Drop for HostStopGuard {
+    fn drop(&mut self) {
+        let _ = Command::new(ret_bin()).arg("stop").output();
+    }
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    let out = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+        .output();
+    let Ok(out) = out else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines().any(|line| line.contains(&format!("\"{pid}\"")))
+}
+
+#[test]
+fn kill_command_terminates_real_process_tree() {
+    let mut parent = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "$c = Start-Process powershell -ArgumentList '-NoProfile','-Command','Start-Sleep 30' -PassThru -WindowStyle Hidden; Write-Output $c.Id; [Console]::Out.Flush(); Start-Sleep 30",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn parent powershell");
+
+    let parent_pid = parent.id();
+    let stdout = parent.stdout.take().expect("stdout piped");
+    let mut reader = BufReader::new(stdout);
+    let mut first_line = String::new();
+    reader
+        .read_line(&mut first_line)
+        .expect("read grandchild pid");
+    let grandchild_pid: u32 = first_line
+        .trim()
+        .parse()
+        .expect("valid grandchild pid integer");
+
+    assert!(is_pid_alive(parent_pid), "parent should be alive before kill");
+    assert!(
+        is_pid_alive(grandchild_pid),
+        "grandchild should be alive before kill"
+    );
+
+    let out = Command::new(ret_bin())
+        .args([
+            "kill",
+            "--pid",
+            &parent_pid.to_string(),
+            "--tree",
+            "--no-uac",
+            "--json",
+        ])
+        .output()
+        .expect("run ret kill");
+
+    let _ = parent.wait();
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "ret kill failed: status={:?} stdout={} stderr={}",
+        out.status,
+        stdout_str,
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let json: Value = serde_json::from_str(&stdout_str).expect("valid kill json");
+    let terminated: Vec<u64> = json["terminated"]
+        .as_array()
+        .expect("terminated array")
+        .iter()
+        .filter_map(|v| v.as_u64())
+        .collect();
+    assert!(terminated.contains(&(parent_pid as u64)));
+    assert!(terminated.contains(&(grandchild_pid as u64)));
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && (is_pid_alive(parent_pid) || is_pid_alive(grandchild_pid)) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!is_pid_alive(parent_pid), "parent should be dead after kill");
+    assert!(
+        !is_pid_alive(grandchild_pid),
+        "grandchild should be dead after tree kill"
+    );
+}
+
+#[test]
+fn kill_command_refuses_protected_system_pid() {
+    let out = Command::new(ret_bin())
+        .args(["kill", "--pid", "4", "--no-uac"])
+        .output()
+        .expect("run ret kill on pid 4");
+    assert!(!out.status.success(), "must refuse killing System PID 4");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("protected"),
+        "expected protected refusal message, got: {stderr}"
+    );
+}
+
+#[test]
+fn host_daemon_lifecycle_and_single_instance_mutex() {
+    let _lock = HOST_TEST_LOCK.lock().unwrap();
+    let _guard = HostStopGuard;
+
+    let _ = Command::new(ret_bin()).arg("stop").output();
+
+    let mut host1 = Command::new(ret_host_bin())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn ret-host");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut ready_seen = false;
+    while Instant::now() < deadline {
+        let out = Command::new(ret_bin())
+            .args(["status", "--json"])
+            .output()
+            .expect("run ret status");
+        if out.status.success() {
+            let val: Value = serde_json::from_slice(&out.stdout).expect("status json");
+            if val["state"] == "running" && val["ready"] == true {
+                assert!(!val["end_task_label"].as_str().unwrap_or("").is_empty());
+                ready_seen = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready_seen, "ret-host should reach ready state within 5s");
+
+    // Second instance should detect the mutex and exit immediately without disturbing host1.
+    let second = Command::new(ret_host_bin())
+        .output()
+        .expect("spawn second ret-host");
+    assert!(second.status.success());
+
+    let stop_out = Command::new(ret_bin())
+        .arg("stop")
+        .output()
+        .expect("run ret stop");
+    assert!(stop_out.status.success());
+    let _ = host1.wait();
+
+    let after = Command::new(ret_bin())
+        .args(["status", "--json"])
+        .output()
+        .expect("status after stop");
+    let after_val: Value = serde_json::from_slice(&after.stdout).expect("after status json");
+    assert_eq!(after_val["state"], "stopped");
+}
+
+#[test]
+fn install_and_uninstall_are_idempotent_in_custom_root() {
+    let _lock = HOST_TEST_LOCK.lock().unwrap();
+    let _guard = HostStopGuard;
+
+    let temp_root = std::env::temp_dir().join(format!("ret_install_test_{}", std::process::id()));
+    let _dir_guard = TempDirGuard(temp_root.clone());
+
+    for _ in 0..2 {
+        let out = Command::new(ret_bin())
+            .env("RET_INSTALL_DIR", &temp_root)
+            .args(["install", "--no-startup", "--no-path", "--no-start"])
+            .output()
+            .expect("run ret install");
+        assert!(
+            out.status.success(),
+            "install failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(temp_root.join("bin").join("ret.exe").is_file());
+        assert!(temp_root.join("bin").join("ret-host.exe").is_file());
+        assert!(temp_root.join("install-manifest.json").is_file());
+    }
+
+    let uninstall_out = Command::new(ret_bin())
+        .env("RET_INSTALL_DIR", &temp_root)
+        .arg("uninstall")
+        .output()
+        .expect("run ret uninstall");
+    assert!(
+        uninstall_out.status.success(),
+        "uninstall failed: {}",
+        String::from_utf8_lossy(&uninstall_out.stderr)
+    );
+    assert!(!temp_root.join("bin").join("ret.exe").exists());
+    assert!(!temp_root.join("bin").join("ret-host.exe").exists());
+    assert!(!temp_root.exists());
+}
+
+#[test]
+fn installed_ret_can_uninstall_itself() {
+    let _lock = HOST_TEST_LOCK.lock().unwrap();
+    let _guard = HostStopGuard;
+
+    let temp_root =
+        std::env::temp_dir().join(format!("ret_self_uninstall_test_{}", std::process::id()));
+    let _dir_guard = TempDirGuard(temp_root.clone());
+
+    let out = Command::new(ret_bin())
+        .env("RET_INSTALL_DIR", &temp_root)
+        .args(["install", "--no-startup", "--no-path", "--no-start"])
+        .output()
+        .expect("run ret install");
+    assert!(
+        out.status.success(),
+        "install failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let installed_ret = temp_root.join("bin").join("ret.exe");
+    assert!(installed_ret.is_file());
+
+    let self_uninstall = Command::new(&installed_ret)
+        .env("RET_INSTALL_DIR", &temp_root)
+        .arg("uninstall")
+        .output()
+        .expect("run installed ret.exe uninstall");
+    assert!(
+        self_uninstall.status.success(),
+        "self-uninstall failed: {}",
+        String::from_utf8_lossy(&self_uninstall.stderr)
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline && temp_root.exists() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        !installed_ret.exists(),
+        "installed ret.exe should be removed after self-uninstall"
+    );
+    assert!(
+        !temp_root.exists(),
+        "install root should be completely removed after self-uninstall"
+    );
+}
+
+#[test]
+fn i18n_and_doctor_cli_json_outputs() {
+    let out_auto = Command::new(ret_bin())
+        .args(["i18n", "--json"])
+        .output()
+        .expect("ret i18n --json");
+    assert!(out_auto.status.success());
+    let auto_val: Value = serde_json::from_slice(&out_auto.stdout).expect("i18n json");
+    let end_task = auto_val["strings"]["end_task"].as_str().unwrap_or("");
+    assert!(!end_task.is_empty());
+
+    let out_en = Command::new(ret_bin())
+        .args(["i18n", "--lang", "en", "--json"])
+        .output()
+        .expect("ret i18n --lang en");
+    let en_val: Value = serde_json::from_slice(&out_en.stdout).expect("en i18n json");
+    assert_eq!(en_val["strings"]["end_task"], "End task");
+
+    let out_tw = Command::new(ret_bin())
+        .args(["i18n", "--lang", "zh-TW", "--json"])
+        .output()
+        .expect("ret i18n --lang zh-TW");
+    let tw_val: Value = serde_json::from_slice(&out_tw.stdout).expect("tw i18n json");
+    assert_eq!(tw_val["strings"]["end_task"], "結束工作");
+
+    let doc = Command::new(ret_bin())
+        .args(["doctor", "--json"])
+        .output()
+        .expect("ret doctor --json");
+    assert!(doc.status.success());
+    let doc_val: Value = serde_json::from_slice(&doc.stdout).expect("doctor json");
+    assert!(doc_val["host_status"]["language_tag"].is_string());
+    assert!(doc_val["preferred_ui_languages"].is_array());
+}
