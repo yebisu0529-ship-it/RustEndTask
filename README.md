@@ -1,4 +1,4 @@
-# RustEndTask (`ret`) v0.1.0
+# RustEndTask (`ret`) v0.1.1
 
 **English** | [日本語](README.ja.md)
 
@@ -31,7 +31,7 @@ This downloads the latest release ZIP from GitHub Releases, verifies its SHA-256
 - `-NoStartup`: skip registering Windows startup autorun
 - `-NoPath`: skip adding `%LOCALAPPDATA%\RustEndTask\bin` to user `PATH`
 - `-NoStart`: install files without starting `ret-host.exe`
-- `-Version v0.1.0`: install a specific release tag
+- `-Version v0.1.1`: install a specific release tag
 - `-InstallDir <Path>`: override install location (default `%LOCALAPPDATA%\RustEndTask`)
 
 ### Uninstall
@@ -71,12 +71,14 @@ ret run
 ret kill --pid <PID>... [--tree] [--no-uac] [--silent] [--json]
 ret i18n [--lang <TAG>] [--json]
 ret doctor [--json]
+ret logs [--lines N]
+ret probe-taskbar [--json]
 ```
 
 ## How It Works
 
-1. A zero-allocation `WH_MOUSE_LL` hook passes `WM_MOUSEMOVE` straight through and posts only `WM_RBUTTONUP` coordinates to the hidden host window.
-2. When a right-click lands on `Shell_TrayWnd` or `Shell_SecondaryTrayWnd`, a dedicated `COINIT_MULTITHREADED` UI Automation worker inspects the clicked taskbar button and matches it across 5 tiers (`AUMID`, full `.exe` path, executable stem / package token, exact title / `FileDescription`, substring fallback), unwrapping `ApplicationFrameHost.exe` for UWP/Store apps.
+1. A zero-allocation `WH_MOUSE_LL` hook passes `WM_MOUSEMOVE` straight through and posts `WM_RBUTTONDOWN` / `WM_RBUTTONUP` coordinates to the hidden host window.
+2. When a right-click lands on `Shell_TrayWnd` or `Shell_SecondaryTrayWnd`, a dedicated `COINIT_MULTITHREADED` UI Automation worker inspects the clicked taskbar button on press (with a Windows 11 XAML descendant hit-test fallback) and matches it across 5 tiers (`AUMID`, full `.exe` path, executable stem / package token, exact title / `FileDescription`, substring fallback), unwrapping `ApplicationFrameHost.exe` for UWP/Store apps.
 3. Non-running pinned shortcuts, Start/Search/Widgets/System Tray icons, and protected shell processes (including `explorer.exe`) are ignored so the action bar only appears for killable running apps.
 4. While the native Jump List opens, `ret-host.exe` measures monitor DPI and dark/light personalization settings and docks a `WS_EX_NOACTIVATE` Fluent bar directly above or beside the Jump List without stealing focus.
 5. Clicking the bar dismisses the Jump List cleanly and terminates the matched process tree children-first with process-creation-time guards against PID reuse.
@@ -85,8 +87,8 @@ ret doctor [--json]
 
 Built with `--release` (`lto = "fat"`, `codegen-units = 1`, `opt-level = 3`, `strip = true`):
 
-- `ret-host.exe` (resident tray & hook daemon): `403,968 bytes` (`~394 KiB`)
-- `ret.exe` (CLI & installer): `1,100,800 bytes` (`~1.05 MiB`)
+- `ret-host.exe` (resident tray & hook daemon): `438,272 bytes` (`~428 KiB`)
+- `ret.exe` (CLI & installer): `1,156,608 bytes` (`~1.10 MiB`)
 
 ## License
 

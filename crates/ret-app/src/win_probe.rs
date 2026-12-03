@@ -4,8 +4,12 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ret_core::matcher::{exe_filename, match_taskbar_button, KillTarget, RunningWindow, TaskbarButton};
+use ret_core::matcher::{
+    exe_filename, match_taskbar_button, pick_best_hit_rect, KillTarget, RunningWindow,
+    TaskbarButton,
+};
 use ret_core::overlay_state::Rect;
+use serde::Serialize;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -26,7 +30,8 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker,
+    CUIAutomation, IUIAutomation, IUIAutomationTreeWalker, TreeScope_Descendants,
+    UIA_ButtonControlTypeId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
@@ -38,14 +43,24 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW,
 };
 
+use crate::diag::log_line;
 use crate::reg::wide_null;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeKind {
+    PreCapture,
+    ShowOnRelease,
+}
 
 #[derive(Debug, Clone)]
 pub struct ProbeRequest {
+    pub kind: ProbeKind,
     pub req_id: u64,
     pub click_x: i32,
     pub click_y: i32,
+    pub taskbar_hwnd: isize,
     pub taskbar_rect: Rect,
+    pub ignore_hwnd: isize,
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +71,23 @@ pub struct ProbeResult {
     pub taskbar_rect: Rect,
     pub target: Option<KillTarget>,
     pub jump_list: Option<(isize, Rect)>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskbarButtonProbe {
+    pub taskbar_class: String,
+    pub automation_id: String,
+    pub expanded_appid: Option<String>,
+    pub class_name: String,
+    pub name: String,
+    pub rect: Rect,
+    pub matched_target: Option<KillTarget>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskbarProbeReport {
+    pub running_window_count: usize,
+    pub buttons: Vec<TaskbarButtonProbe>,
 }
 
 fn rect_from_win(r: RECT) -> Rect {
@@ -223,41 +255,23 @@ fn query_file_description_uncached(exe_path: &str) -> Option<String> {
     None
 }
 
-pub fn is_point_on_taskbar(x: i32, y: i32) -> Option<Rect> {
-    let hit = unsafe { WindowFromPoint(POINT { x, y }) };
-    if hit.is_invalid() {
-        return None;
-    }
-    let root = unsafe { GetAncestor(hit, GA_ROOT) };
-    let candidate = if root.is_invalid() { hit } else { root };
-    let cls = window_class_name(candidate);
-    if cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" {
-        let mut r = RECT::default();
-        if unsafe { GetWindowRect(candidate, &mut r) }.is_ok() {
-            let rect = rect_from_win(r);
-            if rect.contains(x, y) {
-                return Some(rect);
-            }
-        }
-    }
+pub fn is_window_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    ok.is_ok() && cloaked != 0
+}
 
-    let mut pid = 0u32;
-    unsafe {
-        GetWindowThreadProcessId(candidate, Some(&mut pid));
-    }
-    let is_explorer = query_process_image(pid)
-        .is_some_and(|p| exe_filename(&p).eq_ignore_ascii_case("explorer.exe"));
-    if !is_explorer {
-        return None;
-    }
-
-    struct SearchState {
-        x: i32,
-        y: i32,
-        found: Option<Rect>,
-    }
+fn find_visible_taskbars() -> Vec<(isize, String, Rect)> {
+    struct TrayList(Vec<(isize, String, Rect)>);
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let st = &mut *(lparam.0 as *mut SearchState);
+        let list = &mut *(lparam.0 as *mut TrayList);
         if !IsWindowVisible(hwnd).as_bool() {
             return BOOL(1);
         }
@@ -265,20 +279,54 @@ pub fn is_point_on_taskbar(x: i32, y: i32) -> Option<Rect> {
         if cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" {
             let mut r = RECT::default();
             if GetWindowRect(hwnd, &mut r).is_ok() {
-                let rect = rect_from_win(r);
-                if rect.contains(st.x, st.y) {
-                    st.found = Some(rect);
-                    return BOOL(0);
-                }
+                list.0.push((hwnd.0 as isize, cls, rect_from_win(r)));
             }
         }
         BOOL(1)
     }
-    let mut state = SearchState { x, y, found: None };
+    let mut trays = TrayList(Vec::new());
     unsafe {
-        let _ = EnumWindows(Some(enum_proc), LPARAM((&mut state as *mut SearchState).cast::<std::ffi::c_void>() as isize));
+        let _ = EnumWindows(
+            Some(enum_proc),
+            LPARAM((&mut trays as *mut TrayList).cast::<std::ffi::c_void>() as isize),
+        );
     }
-    state.found
+    trays.0
+}
+
+pub fn is_point_on_taskbar(x: i32, y: i32) -> Option<(isize, Rect)> {
+    let trays = find_visible_taskbars();
+    let (tb_hwnd, _, tb_rect) = trays.into_iter().find(|(_, _, r)| r.contains(x, y))?;
+
+    let hit = unsafe { WindowFromPoint(POINT { x, y }) };
+    if hit.is_invalid() {
+        return Some((tb_hwnd, tb_rect));
+    }
+    let root = unsafe { GetAncestor(hit, GA_ROOT) };
+    let candidate = if root.is_invalid() { hit } else { root };
+    let cls = window_class_name(candidate);
+    if cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" {
+        return Some((tb_hwnd, tb_rect));
+    }
+
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(candidate, Some(&mut pid));
+    }
+    let exe = query_process_image(pid).unwrap_or_default();
+    let fname = exe_filename(&exe);
+    let is_shell = fname.eq_ignore_ascii_case("explorer.exe")
+        || fname.eq_ignore_ascii_case("shellexperiencehost.exe")
+        || fname.eq_ignore_ascii_case("startmenuexperiencehost.exe")
+        || fname.eq_ignore_ascii_case("ret-host.exe");
+    if is_shell {
+        Some((tb_hwnd, tb_rect))
+    } else {
+        log_line(&format!(
+            "taskbar check ({x},{y}) obscured by cls={cls} exe={fname}"
+        ));
+        None
+    }
 }
 
 pub fn monitor_info_for_point(x: i32, y: i32) -> (Rect, Rect, u32) {
@@ -434,29 +482,36 @@ pub fn find_jump_list_popup(
     click_x: i32,
     click_y: i32,
     taskbar_rect: Rect,
+    ignore_hwnd: isize,
 ) -> Option<(isize, Rect)> {
     struct PopupCtx {
         click_x: i32,
         click_y: i32,
         taskbar_rect: Rect,
-        best: Option<(i64, isize, Rect)>,
+        ignore_hwnd: isize,
+        best: Option<(i64, isize, Rect, String, String)>,
     }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &mut *(lparam.0 as *mut PopupCtx);
-        if !IsWindowVisible(hwnd).as_bool() {
+        if hwnd.0 as isize == ctx.ignore_hwnd {
+            return BOOL(1);
+        }
+        if !IsWindowVisible(hwnd).as_bool() || is_window_cloaked(hwnd) {
             return BOOL(1);
         }
         let cls = window_class_name(hwnd);
-        let is_popup_cls = matches!(
+        if matches!(
             cls.as_str(),
-            "Xaml_WindowedPopupClass"
-                | "Windows.UI.Core.CoreWindow"
-                | "DV2ControlHost"
-                | "LauncherTipWnd"
-                | "#32768"
-        );
-        if !is_popup_cls {
+            "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Progman"
+                | "WorkerW"
+                | "CabinetWClass"
+                | "TaskListThumbnailWnd"
+                | "Shell_InputSwitchTopLevelWindow"
+                | "Tooltips_class32"
+        ) {
             return BOOL(1);
         }
 
@@ -504,9 +559,24 @@ pub fn find_jump_list_popup(
             return BOOL(1);
         }
 
-        let score = dx + (cy - ctx.click_y).abs() as i64;
-        if ctx.best.is_none_or(|(best_score, _, _)| score < best_score) {
-            ctx.best = Some((score, hwnd.0 as isize, rect));
+        let known_cls = matches!(
+            cls.as_str(),
+            "Xaml_WindowedPopupClass"
+                | "Windows.UI.Core.CoreWindow"
+                | "DV2ControlHost"
+                | "LauncherTipWnd"
+                | "#32768"
+        );
+        let class_penalty = if known_cls { 0 } else { 500 };
+        let score = dx + (cy - ctx.click_y).abs() as i64 + class_penalty;
+        if ctx.best.as_ref().is_none_or(|(best_score, _, _, _, _)| score < *best_score) {
+            ctx.best = Some((
+                score,
+                hwnd.0 as isize,
+                rect,
+                cls,
+                fname.to_string(),
+            ));
         }
         BOOL(1)
     }
@@ -515,6 +585,7 @@ pub fn find_jump_list_popup(
         click_x,
         click_y,
         taskbar_rect,
+        ignore_hwnd,
         best: None,
     };
     unsafe {
@@ -523,7 +594,13 @@ pub fn find_jump_list_popup(
             LPARAM((&mut ctx as *mut PopupCtx).cast::<std::ffi::c_void>() as isize),
         );
     }
-    ctx.best.map(|(_, hwnd, rect)| (hwnd, rect))
+    ctx.best.map(|(_, hwnd, rect, cls, exe)| {
+        log_line(&format!(
+            "jl found hwnd=0x{hwnd:X} cls={cls} exe={exe} rect=({},{},{},{})",
+            rect.left, rect.top, rect.right, rect.bottom
+        ));
+        (hwnd, rect)
+    })
 }
 
 fn expand_known_folder_appid(raw_aid: &str) -> Option<String> {
@@ -579,68 +656,237 @@ fn is_non_app_taskbar_control(aid: &str, cls: &str) -> bool {
     check(aid) || check(cls)
 }
 
-fn probe_taskbar_button(
+fn collect_taskbar_candidates(
     uia: &IUIAutomation,
-    walker: &IUIAutomationTreeWalker,
-    x: i32,
-    y: i32,
-) -> Option<TaskbarButton> {
-    let mut cur: IUIAutomationElement = unsafe { uia.ElementFromPoint(POINT { x, y }) }.ok()?;
-    let mut fallback: Option<(String, String, String)> = None;
-
-    for _ in 0..7 {
-        let aid = unsafe { cur.CurrentAutomationId() }
+    taskbar_hwnd: isize,
+) -> Vec<(Rect, TaskbarButton)> {
+    let mut out = Vec::new();
+    let Ok(root) = (unsafe { uia.ElementFromHandle(HWND(taskbar_hwnd as *mut std::ffi::c_void)) })
+    else {
+        return out;
+    };
+    let Ok(cond) = (unsafe { uia.CreateTrueCondition() }) else {
+        return out;
+    };
+    let Ok(arr) = (unsafe { root.FindAll(TreeScope_Descendants, &cond) }) else {
+        return out;
+    };
+    let len = unsafe { arr.Length() }.unwrap_or(0);
+    for i in 0..len {
+        let Ok(el) = (unsafe { arr.GetElement(i) }) else {
+            continue;
+        };
+        let aid = unsafe { el.CurrentAutomationId() }
             .map(|b| b.to_string())
             .unwrap_or_default();
-        let name = unsafe { cur.CurrentName() }
+        let cls = unsafe { el.CurrentClassName() }
             .map(|b| b.to_string())
             .unwrap_or_default();
-        let cls = unsafe { cur.CurrentClassName() }
-            .map(|b| b.to_string())
-            .unwrap_or_default();
-
         if is_non_app_taskbar_control(&aid, &cls) {
-            return None;
+            continue;
         }
-
+        let Ok(r) = (unsafe { el.CurrentBoundingRectangle() }) else {
+            continue;
+        };
+        let rect = rect_from_win(r);
+        let w = rect.width();
+        let h = rect.height();
+        if !(16..=480).contains(&w) || !(16..=160).contains(&h) {
+            continue;
+        }
+        let name = unsafe { el.CurrentName() }
+            .map(|b| b.to_string())
+            .unwrap_or_default();
+        let ctrl_type = unsafe { el.CurrentControlType() }.unwrap_or_default();
         let has_appid = aid
             .get(..6)
             .is_some_and(|p| p.eq_ignore_ascii_case("Appid:"));
         let is_win11_btn = cls.contains("TaskListButton");
-        if has_appid || is_win11_btn {
+        let is_button_like = (ctrl_type == UIA_ButtonControlTypeId
+            || ctrl_type == UIA_ListItemControlTypeId
+            || ctrl_type == UIA_MenuItemControlTypeId)
+            && (!aid.trim().is_empty() || !name.trim().is_empty());
+
+        if has_appid || is_win11_btn || is_button_like {
             let expanded_appid = expand_known_folder_appid(&aid);
-            return Some(TaskbarButton {
-                automation_id: aid,
-                name,
-                expanded_appid,
-                class_name: cls,
-                is_task_button: true,
-            });
+            out.push((
+                rect,
+                TaskbarButton {
+                    automation_id: aid,
+                    name,
+                    expanded_appid,
+                    class_name: cls,
+                    is_task_button: true,
+                },
+            ));
         }
+    }
+    out
+}
 
-        if fallback.is_none() && (!name.trim().is_empty() || !aid.trim().is_empty()) {
-            fallback = Some((aid.clone(), name.clone(), cls.clone()));
-        }
+fn probe_taskbar_button(
+    uia: &IUIAutomation,
+    walker: &IUIAutomationTreeWalker,
+    taskbar_hwnd: isize,
+    x: i32,
+    y: i32,
+) -> Option<(TaskbarButton, &'static str)> {
+    let mut efp_summary = String::from("none");
+    if let Ok(mut cur) = unsafe { uia.ElementFromPoint(POINT { x, y }) } {
+        let mut fallback: Option<(String, String, String)> = None;
+        for depth in 0..10 {
+            let aid = unsafe { cur.CurrentAutomationId() }
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            let name = unsafe { cur.CurrentName() }
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            let cls = unsafe { cur.CurrentClassName() }
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            if depth == 0 {
+                efp_summary = format!("cls={cls} aid={aid} name={name}");
+            }
 
-        if (cls == "MSTaskListWClass" || aid == "TaskbarFrame") && fallback.is_some() {
-            let (faid, fname, fcls) = fallback?;
-            let expanded_appid = expand_known_folder_appid(&faid);
-            return Some(TaskbarButton {
-                automation_id: faid,
-                name: fname,
-                expanded_appid,
-                class_name: fcls,
-                is_task_button: true,
-            });
-        }
+            if is_non_app_taskbar_control(&aid, &cls) {
+                log_line(&format!("uia non_app_control at ({x},{y}) {efp_summary}"));
+                return None;
+            }
 
-        match unsafe { walker.GetParentElement(&cur) } {
-            Ok(parent) => cur = parent,
-            Err(_) => break,
+            let has_appid = aid
+                .get(..6)
+                .is_some_and(|p| p.eq_ignore_ascii_case("Appid:"));
+            let is_win11_btn = cls.contains("TaskListButton");
+            if has_appid || is_win11_btn {
+                let expanded_appid = expand_known_folder_appid(&aid);
+                return Some((
+                    TaskbarButton {
+                        automation_id: aid,
+                        name,
+                        expanded_appid,
+                        class_name: cls,
+                        is_task_button: true,
+                    },
+                    "walk_up",
+                ));
+            }
+
+            if fallback.is_none() && (!name.trim().is_empty() || !aid.trim().is_empty()) {
+                fallback = Some((aid.clone(), name.clone(), cls.clone()));
+            }
+
+            if (cls == "MSTaskListWClass" || aid == "TaskbarFrame") && fallback.is_some() {
+                let (faid, fname, fcls) = fallback?;
+                let expanded_appid = expand_known_folder_appid(&faid);
+                return Some((
+                    TaskbarButton {
+                        automation_id: faid,
+                        name: fname,
+                        expanded_appid,
+                        class_name: fcls,
+                        is_task_button: true,
+                    },
+                    "walk_up",
+                ));
+            }
+
+            match unsafe { walker.GetParentElement(&cur) } {
+                Ok(parent) => cur = parent,
+                Err(_) => break,
+            }
         }
     }
 
+    if taskbar_hwnd != 0 {
+        let candidates = collect_taskbar_candidates(uia, taskbar_hwnd);
+        let count = candidates.len();
+        if let Some(idx) = pick_best_hit_rect(x, y, &candidates, 3) {
+            let btn = candidates.into_iter().nth(idx)?.1;
+            return Some((btn, "descendants"));
+        }
+        log_line(&format!(
+            "uia none at ({x},{y}) efp=[{efp_summary}] descendants_candidates={count}"
+        ));
+    } else {
+        log_line(&format!("uia none at ({x},{y}) efp=[{efp_summary}] no_tb_hwnd"));
+    }
+
     None
+}
+
+pub fn probe_all_taskbar_buttons() -> TaskbarProbeReport {
+    let coinit = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let should_uninit = coinit.is_ok();
+    let self_pid = unsafe { GetCurrentProcessId() };
+    let mut desc_cache = HashMap::new();
+    let windows = enumerate_running_windows(&mut desc_cache);
+    let mut buttons = Vec::new();
+
+    if let Ok(uia) = unsafe { CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_ALL) }
+    {
+        for (tb_hwnd, tb_cls, _) in find_visible_taskbars() {
+            for (rect, btn) in collect_taskbar_candidates(&uia, tb_hwnd) {
+                let matched_target = match_taskbar_button(&btn, &windows, self_pid);
+                buttons.push(TaskbarButtonProbe {
+                    taskbar_class: tb_cls.clone(),
+                    automation_id: btn.automation_id,
+                    expanded_appid: btn.expanded_appid,
+                    class_name: btn.class_name,
+                    name: btn.name,
+                    rect,
+                    matched_target,
+                });
+            }
+        }
+    }
+
+    if should_uninit {
+        unsafe { CoUninitialize() };
+    }
+
+    TaskbarProbeReport {
+        running_window_count: windows.len(),
+        buttons,
+    }
+}
+
+struct CachedPreCapture {
+    x: i32,
+    y: i32,
+    captured_at: Instant,
+    target: Option<KillTarget>,
+}
+
+fn resolve_target_once(
+    uia: &Option<IUIAutomation>,
+    walker: &Option<IUIAutomationTreeWalker>,
+    desc_cache: &mut HashMap<String, Option<String>>,
+    self_pid: u32,
+    req: &ProbeRequest,
+) -> Option<KillTarget> {
+    let (btn, mode) = match (uia, walker) {
+        (Some(u), Some(w)) => {
+            probe_taskbar_button(u, w, req.taskbar_hwnd, req.click_x, req.click_y)?
+        }
+        _ => {
+            log_line("uia unavailable");
+            return None;
+        }
+    };
+    let windows = enumerate_running_windows(desc_cache);
+    let win_count = windows.len();
+    let target = match_taskbar_button(&btn, &windows, self_pid);
+    match &target {
+        Some(t) => log_line(&format!(
+            "match ok mode={mode} tier={:?} pids={:?} aid={} name={}",
+            t.match_tier, t.root_pids, btn.automation_id, btn.name
+        )),
+        None => log_line(&format!(
+            "match none mode={mode} windows={win_count} aid={} expanded={:?} cls={} name={}",
+            btn.automation_id, btn.expanded_appid, btn.class_name, btn.name
+        )),
+    }
+    target
 }
 
 pub fn spawn_uia_worker(
@@ -660,55 +906,97 @@ pub fn spawn_uia_worker(
                 unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL) }.ok();
             let walker: Option<IUIAutomationTreeWalker> =
                 uia.as_ref().and_then(|u| unsafe { u.ControlViewWalker() }.ok());
+            if uia.is_none() {
+                log_line("CoCreateInstance(CUIAutomation) failed");
+            }
             let mut desc_cache: HashMap<String, Option<String>> = HashMap::new();
+            let mut cached: Option<CachedPreCapture> = None;
 
             while let Ok(mut req) = rx.recv() {
                 while let Ok(newer) = rx.try_recv() {
                     req = newer;
                 }
-                if req.req_id != latest_req_id.load(Ordering::Acquire) {
-                    continue;
-                }
 
-                let button = match (&uia, &walker) {
-                    (Some(u), Some(w)) => probe_taskbar_button(u, w, req.click_x, req.click_y),
-                    _ => None,
-                };
-
-                let target = button.and_then(|btn| {
-                    let windows = enumerate_running_windows(&mut desc_cache);
-                    match_taskbar_button(&btn, &windows, self_pid)
-                });
-
-                let mut jump_list = None;
-                if target.is_some() {
-                    let deadline = Instant::now() + Duration::from_millis(220);
-                    loop {
-                        if req.req_id != latest_req_id.load(Ordering::Acquire) {
-                            break;
-                        }
-                        if let Some(found) =
-                            find_jump_list_popup(req.click_x, req.click_y, req.taskbar_rect)
-                        {
-                            jump_list = Some(found);
-                            break;
-                        }
-                        if Instant::now() >= deadline {
-                            break;
-                        }
-                        thread::sleep(Duration::from_millis(20));
+                match req.kind {
+                    ProbeKind::PreCapture => {
+                        let target = resolve_target_once(
+                            &uia,
+                            &walker,
+                            &mut desc_cache,
+                            self_pid,
+                            &req,
+                        );
+                        cached = Some(CachedPreCapture {
+                            x: req.click_x,
+                            y: req.click_y,
+                            captured_at: Instant::now(),
+                            target,
+                        });
                     }
-                }
+                    ProbeKind::ShowOnRelease => {
+                        if req.req_id != latest_req_id.load(Ordering::Acquire) {
+                            continue;
+                        }
 
-                if req.req_id == latest_req_id.load(Ordering::Acquire) {
-                    on_result(ProbeResult {
-                        req_id: req.req_id,
-                        click_x: req.click_x,
-                        click_y: req.click_y,
-                        taskbar_rect: req.taskbar_rect,
-                        target,
-                        jump_list,
-                    });
+                        let reused = cached.take().and_then(|c| {
+                            let near = (c.x - req.click_x).abs() <= 80
+                                && (c.y - req.click_y).abs() <= 80;
+                            let fresh = c.captured_at.elapsed() <= Duration::from_millis(2500);
+                            if near && fresh {
+                                Some(c.target)
+                            } else {
+                                None
+                            }
+                        });
+
+                        let target = match reused {
+                            Some(t) => t,
+                            None => resolve_target_once(
+                                &uia,
+                                &walker,
+                                &mut desc_cache,
+                                self_pid,
+                                &req,
+                            ),
+                        };
+
+                        let mut jump_list = None;
+                        if target.is_some() {
+                            let deadline = Instant::now() + Duration::from_millis(240);
+                            loop {
+                                if req.req_id != latest_req_id.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                if let Some(found) = find_jump_list_popup(
+                                    req.click_x,
+                                    req.click_y,
+                                    req.taskbar_rect,
+                                    req.ignore_hwnd,
+                                ) {
+                                    jump_list = Some(found);
+                                    break;
+                                }
+                                if Instant::now() >= deadline {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(20));
+                            }
+                            if jump_list.is_none() {
+                                log_line("jl none within 240ms; docking fallback above taskbar");
+                            }
+                        }
+
+                        if req.req_id == latest_req_id.load(Ordering::Acquire) {
+                            on_result(ProbeResult {
+                                req_id: req.req_id,
+                                click_x: req.click_x,
+                                click_y: req.click_y,
+                                taskbar_rect: req.taskbar_rect,
+                                target,
+                                jump_list,
+                            });
+                        }
+                    }
                 }
             }
 

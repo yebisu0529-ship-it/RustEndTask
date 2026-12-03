@@ -1,4 +1,4 @@
-# RustEndTask (`ret`) v0.1.0
+# RustEndTask (`ret`) v0.1.1
 
 [English](README.md) | **日本語**
 
@@ -31,7 +31,7 @@ irm https://raw.githubusercontent.com/yebisu0529-ship-it/RustEndTask/main/instal
 - `-NoStartup`: Windows 起動時の自動実行登録をスキップ
 - `-NoPath`: ユーザー `PATH` への追加をスキップ
 - `-NoStart`: ファイル配置のみ行い常駐プロセスを起動しない
-- `-Version v0.1.0`: 指定バージョンのリリースを導入
+- `-Version v0.1.1`: 指定バージョンのリリースを導入
 - `-InstallDir <Path>`: インストール先ディレクトリを変更（既定: `%LOCALAPPDATA%\RustEndTask`）
 
 ### アンインストール
@@ -71,12 +71,14 @@ ret run
 ret kill --pid <PID>... [--tree] [--no-uac] [--silent] [--json]
 ret i18n [--lang <TAG>] [--json]
 ret doctor [--json]
+ret logs [--lines N]
+ret probe-taskbar [--json]
 ```
 
 ## 仕組み
 
-1. `WH_MOUSE_LL` フックが `WM_MOUSEMOVE` をゼロ処理で素通ししつつ、`WM_RBUTTONUP` 座標だけをバックグラウンドのホストウィンドウへ通知します。
-2. タスクバー（`Shell_TrayWnd` / `Shell_SecondaryTrayWnd`）上の右クリックを検知すると、専用スレッドの UI Automation ワーカーがボタンの `Appid` と実行中ウィンドウ群を 5 段階で照合し、UWP アプリ（`ApplicationFrameHost.exe`）の実プロセス PID も特定します。
+1. `WH_MOUSE_LL` フックが `WM_MOUSEMOVE` をゼロ処理で素通ししつつ、`WM_RBUTTONDOWN` / `WM_RBUTTONUP` 座標だけをバックグラウンドのホストウィンドウへ通知します。
+2. タスクバー（`Shell_TrayWnd` / `Shell_SecondaryTrayWnd`）上の右クリックを検知すると、専用スレッドの UI Automation ワーカーが押下時点でボタンの `Appid` を取得し（Windows 11 XAML アイランドのコンテナ判定時は子孫要素ヒットテストへ自動フォールバック）、実行中ウィンドウ群を 5 段階で照合して UWP アプリ（`ApplicationFrameHost.exe`）の実プロセス PID も特定します。
 3. 未起動のピン留めアイコン、スタート / 検索 / 通知領域アイコン、`explorer.exe` などのシステム保護プロセスにはバーを表示しません。
 4. Windows 標準の右クリックメニューの位置とモニター DPI・個人用設定（ダーク / ライトモード）を自動取得し、フォーカスを奪わない（`WS_EX_NOACTIVATE`）ボタンバーを直上に表示します。
 5. ボタンをクリックすると標準メニューを閉じたうえで、PID 再利用防止の生成時刻チェック付きで子プロセスから順にプロセスツリーを強制終了します。
@@ -85,8 +87,8 @@ ret doctor [--json]
 
 `--release` (`lto = "fat"`, `codegen-units = 1`, `opt-level = 3`, `strip = true`) での計測値:
 
-- `ret-host.exe` (常駐トレイ / フック本体): `403,968 bytes` (`約 394 KiB`)
-- `ret.exe` (CLI / インストーラー): `1,100,800 bytes` (`約 1.05 MiB`)
+- `ret-host.exe` (常駐トレイ / フック本体): `438,272 bytes` (`約 428 KiB`)
+- `ret.exe` (CLI / インストーラー): `1,156,608 bytes` (`約 1.10 MiB`)
 
 ## ライセンス
 

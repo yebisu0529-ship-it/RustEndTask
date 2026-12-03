@@ -9,13 +9,13 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, ExtCreatePen, FillRect,
-    FrameRect, GetDC, LineTo, MoveToEx, ReleaseDC, SelectObject, SetBkMode, SetTextColor, BitBlt,
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_LEFT,
-    DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_SEMIBOLD, HFONT, LOGBRUSH, OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT, PS_ENDCAP_ROUND, PS_GEOMETRIC, PS_JOIN_ROUND, PS_SOLID, SRCCOPY, TRANSPARENT,
-    BS_SOLID, DT_CALCRECT,
+    FrameRect, GetDC, LineTo, MoveToEx, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
+    UpdateWindow, BS_SOLID, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DT_CALCRECT, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_SEMIBOLD,
+    HFONT, LOGBRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_ENDCAP_ROUND, PS_GEOMETRIC,
+    PS_JOIN_ROUND, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -209,6 +209,7 @@ impl OverlayWindow {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(self.hwnd, None, false);
+            let _ = UpdateWindow(self.hwnd);
         }
     }
 

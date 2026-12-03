@@ -1,5 +1,7 @@
 use serde::Serialize;
 
+use crate::overlay_state::Rect;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TaskbarButton {
     pub automation_id: String,
@@ -115,8 +117,8 @@ pub fn strip_running_window_suffix(uia_name: &str) -> &str {
     let trimmed = uia_name.trim();
     if let Some((head, tail)) = trimmed.rsplit_once(" - ") {
         let tail_trim = tail.trim();
-        let digit_count = tail_trim.bytes().take_while(|b| b.is_ascii_digit()).count();
-        if digit_count > 0 && digit_count < tail_trim.len() {
+        let has_digit = tail_trim.bytes().any(|b| b.is_ascii_digit());
+        if has_digit {
             let tail_lower = tail_trim.to_ascii_lowercase();
             if WINDOW_COUNT_SUFFIX_KEYWORDS
                 .iter()
@@ -126,7 +128,45 @@ pub fn strip_running_window_suffix(uia_name: &str) -> &str {
             }
         }
     }
+    if let Some(inner_no_close) = trimmed.strip_suffix(')') {
+        if let Some((head, tail)) = inner_no_close.rsplit_once('(') {
+            let tail_trim = tail.trim();
+            if tail_trim.bytes().any(|b| b.is_ascii_digit()) {
+                let tail_lower = tail_trim.to_ascii_lowercase();
+                if WINDOW_COUNT_SUFFIX_KEYWORDS
+                    .iter()
+                    .any(|kw| tail_lower.contains(kw))
+                {
+                    return head.trim();
+                }
+            }
+        }
+    }
     trimmed
+}
+
+pub fn pick_best_hit_rect<T>(x: i32, y: i32, items: &[(Rect, T)], tolerance: i32) -> Option<usize> {
+    let mut best: Option<(i64, usize)> = None;
+    for (idx, (rect, _)) in items.iter().enumerate() {
+        let w = rect.width();
+        let h = rect.height();
+        if w <= 0 || h <= 0 {
+            continue;
+        }
+        let expanded = Rect {
+            left: rect.left - tolerance,
+            top: rect.top - tolerance,
+            right: rect.right + tolerance,
+            bottom: rect.bottom + tolerance,
+        };
+        if expanded.contains(x, y) {
+            let area = (w as i64) * (h as i64);
+            if best.is_none_or(|(best_area, _)| area < best_area) {
+                best = Some((area, idx));
+            }
+        }
+    }
+    best.map(|(_, idx)| idx)
 }
 
 fn clean_appid(raw: &str) -> Option<String> {
@@ -333,8 +373,52 @@ mod tests {
             strip_running_window_suffix("Visual Studio Code - 2 実行中のウィンドウ"),
             "Visual Studio Code"
         );
+        assert_eq!(
+            strip_running_window_suffix("Google Chrome - 実行中のウィンドウ: 2"),
+            "Google Chrome"
+        );
+        assert_eq!(
+            strip_running_window_suffix("メモ帳 (1 個の実行中のウィンドウ)"),
+            "メモ帳"
+        );
         assert_eq!(strip_running_window_suffix("Track - 01 Intro"), "Track - 01 Intro");
         assert_eq!(strip_running_window_suffix("Report - 2026"), "Report - 2026");
+    }
+
+    #[test]
+    fn picks_smallest_containing_rect_within_tolerance() {
+        let items = vec![
+            (
+                Rect {
+                    left: 0,
+                    top: 1000,
+                    right: 1920,
+                    bottom: 1080,
+                },
+                "frame",
+            ),
+            (
+                Rect {
+                    left: 500,
+                    top: 1032,
+                    right: 544,
+                    bottom: 1080,
+                },
+                "button",
+            ),
+            (
+                Rect {
+                    left: 550,
+                    top: 1032,
+                    right: 594,
+                    bottom: 1080,
+                },
+                "other",
+            ),
+        ];
+        assert_eq!(pick_best_hit_rect(520, 1050, &items, 3), Some(1));
+        assert_eq!(pick_best_hit_rect(546, 1050, &items, 3), Some(1));
+        assert_eq!(pick_best_hit_rect(200, 500, &items, 3), None);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 pub mod cli;
+pub mod diag;
 pub mod error;
 pub mod hook;
 pub mod host;
@@ -180,6 +181,46 @@ pub fn run_cli() -> CliResult<ExitCode> {
                     report.startup_registered,
                     report.in_user_path
                 );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Logs(args) => {
+            let path = diag::log_path();
+            println!("log={}", path.display());
+            for line in diag::read_tail_lines(args.lines) {
+                println!("{line}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::ProbeTaskbar(args) => {
+            let report = win_probe::probe_all_taskbar_buttons();
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "running_windows={} buttons={}",
+                    report.running_window_count,
+                    report.buttons.len()
+                );
+                for btn in &report.buttons {
+                    let target_info = btn
+                        .matched_target
+                        .as_ref()
+                        .map(|t| format!("pids={:?} tier={:?}", t.root_pids, t.match_tier))
+                        .unwrap_or_else(|| "none".to_string());
+                    println!(
+                        "  [{}] rect=({},{},{},{}) cls={} aid={} name=\"{}\" -> {}",
+                        btn.taskbar_class,
+                        btn.rect.left,
+                        btn.rect.top,
+                        btn.rect.right,
+                        btn.rect.bottom,
+                        btn.class_name,
+                        btn.automation_id,
+                        btn.name,
+                        target_info
+                    );
+                }
             }
             Ok(ExitCode::SUCCESS)
         }

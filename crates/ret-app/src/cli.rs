@@ -31,6 +31,10 @@ pub enum Commands {
     I18n(I18nArgs),
     /// Run environment checks (Windows build, UI language, theme, startup, PATH, daemon)
     Doctor(JsonArgs),
+    /// Show recent daemon diagnostic logs
+    Logs(LogsArgs),
+    /// Inspect live taskbar buttons and how they match running windows
+    ProbeTaskbar(JsonArgs),
 }
 
 #[derive(Debug, Args)]
@@ -47,6 +51,12 @@ pub struct InstallArgs {
 pub struct JsonArgs {
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct LogsArgs {
+    #[arg(long, default_value_t = 40)]
+    pub lines: usize,
 }
 
 #[derive(Debug, Args)]

@@ -17,11 +17,14 @@ fn ret_host_bin() -> &'static str {
     env!("CARGO_BIN_EXE_ret-host")
 }
 
-struct HostStopGuard;
+struct HostStopGuard(PathBuf);
 
 impl Drop for HostStopGuard {
     fn drop(&mut self) {
-        let _ = Command::new(ret_bin()).arg("stop").output();
+        let _ = Command::new(ret_bin())
+            .env("RET_INSTALL_DIR", &self.0)
+            .arg("stop")
+            .output();
     }
 }
 
@@ -135,11 +138,17 @@ fn kill_command_refuses_protected_system_pid() {
 #[test]
 fn host_daemon_lifecycle_and_single_instance_mutex() {
     let _lock = HOST_TEST_LOCK.lock().unwrap();
-    let _guard = HostStopGuard;
+    let temp_root = std::env::temp_dir().join(format!("ret_host_lifecycle_{}", std::process::id()));
+    let _dir_guard = TempDirGuard(temp_root.clone());
+    let _guard = HostStopGuard(temp_root.clone());
 
-    let _ = Command::new(ret_bin()).arg("stop").output();
+    let _ = Command::new(ret_bin())
+        .env("RET_INSTALL_DIR", &temp_root)
+        .arg("stop")
+        .output();
 
     let mut host1 = Command::new(ret_host_bin())
+        .env("RET_INSTALL_DIR", &temp_root)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -150,6 +159,7 @@ fn host_daemon_lifecycle_and_single_instance_mutex() {
     let mut ready_seen = false;
     while Instant::now() < deadline {
         let out = Command::new(ret_bin())
+            .env("RET_INSTALL_DIR", &temp_root)
             .args(["status", "--json"])
             .output()
             .expect("run ret status");
@@ -165,13 +175,27 @@ fn host_daemon_lifecycle_and_single_instance_mutex() {
     }
     assert!(ready_seen, "ret-host should reach ready state within 5s");
 
+    let logs_out = Command::new(ret_bin())
+        .env("RET_INSTALL_DIR", &temp_root)
+        .args(["logs", "--lines", "10"])
+        .output()
+        .expect("run ret logs");
+    assert!(logs_out.status.success());
+    let logs_txt = String::from_utf8_lossy(&logs_out.stdout);
+    assert!(
+        logs_txt.contains("host started"),
+        "expected host started in logs, got: {logs_txt}"
+    );
+
     // Second instance should detect the mutex and exit immediately without disturbing host1.
     let second = Command::new(ret_host_bin())
+        .env("RET_INSTALL_DIR", &temp_root)
         .output()
         .expect("spawn second ret-host");
     assert!(second.status.success());
 
     let stop_out = Command::new(ret_bin())
+        .env("RET_INSTALL_DIR", &temp_root)
         .arg("stop")
         .output()
         .expect("run ret stop");
@@ -179,6 +203,7 @@ fn host_daemon_lifecycle_and_single_instance_mutex() {
     let _ = host1.wait();
 
     let after = Command::new(ret_bin())
+        .env("RET_INSTALL_DIR", &temp_root)
         .args(["status", "--json"])
         .output()
         .expect("status after stop");
@@ -189,10 +214,10 @@ fn host_daemon_lifecycle_and_single_instance_mutex() {
 #[test]
 fn install_and_uninstall_are_idempotent_in_custom_root() {
     let _lock = HOST_TEST_LOCK.lock().unwrap();
-    let _guard = HostStopGuard;
 
     let temp_root = std::env::temp_dir().join(format!("ret_install_test_{}", std::process::id()));
     let _dir_guard = TempDirGuard(temp_root.clone());
+    let _guard = HostStopGuard(temp_root.clone());
 
     for _ in 0..2 {
         let out = Command::new(ret_bin())
@@ -228,11 +253,11 @@ fn install_and_uninstall_are_idempotent_in_custom_root() {
 #[test]
 fn installed_ret_can_uninstall_itself() {
     let _lock = HOST_TEST_LOCK.lock().unwrap();
-    let _guard = HostStopGuard;
 
     let temp_root =
         std::env::temp_dir().join(format!("ret_self_uninstall_test_{}", std::process::id()));
     let _dir_guard = TempDirGuard(temp_root.clone());
+    let _guard = HostStopGuard(temp_root.clone());
 
     let out = Command::new(ret_bin())
         .env("RET_INSTALL_DIR", &temp_root)
@@ -306,4 +331,13 @@ fn i18n_and_doctor_cli_json_outputs() {
     let doc_val: Value = serde_json::from_slice(&doc.stdout).expect("doctor json");
     assert!(doc_val["host_status"]["language_tag"].is_string());
     assert!(doc_val["preferred_ui_languages"].is_array());
+
+    let probe = Command::new(ret_bin())
+        .args(["probe-taskbar", "--json"])
+        .output()
+        .expect("ret probe-taskbar --json");
+    assert!(probe.status.success());
+    let probe_val: Value = serde_json::from_slice(&probe.stdout).expect("probe-taskbar json");
+    assert!(probe_val["running_window_count"].is_u64());
+    assert!(probe_val["buttons"].is_array());
 }

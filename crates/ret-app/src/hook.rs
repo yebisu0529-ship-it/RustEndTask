@@ -15,6 +15,7 @@ use crate::error::{CliError, CliResult};
 
 pub const WM_RET_RIGHT_CLICK_UP: u32 = WM_APP + 10;
 pub const WM_RET_ANY_BUTTON_DOWN: u32 = WM_APP + 11;
+pub const WM_RET_RIGHT_CLICK_DOWN: u32 = WM_APP + 14;
 
 pub static HOOK_PAUSED: AtomicBool = AtomicBool::new(false);
 pub static OVERLAY_VISIBLE: AtomicBool = AtomicBool::new(false);
@@ -39,7 +40,18 @@ unsafe extern "system" fn low_level_mouse_proc(
 ) -> LRESULT {
     if n_code >= 0 && !HOOK_PAUSED.load(Ordering::Relaxed) {
         let msg = w_param.0 as u32;
-        if msg == WM_RBUTTONUP {
+        if msg == WM_RBUTTONDOWN {
+            let host_raw = HOST_HWND_RAW.load(Ordering::Relaxed);
+            if host_raw != 0 {
+                let info = &*(l_param.0 as *const MSLLHOOKSTRUCT);
+                let _ = PostMessageW(
+                    HWND(host_raw as *mut std::ffi::c_void),
+                    WM_RET_RIGHT_CLICK_DOWN,
+                    WPARAM(pack_coord(info.pt.x)),
+                    LPARAM(pack_coord(info.pt.y) as isize),
+                );
+            }
+        } else if msg == WM_RBUTTONUP {
             let host_raw = HOST_HWND_RAW.load(Ordering::Relaxed);
             if host_raw != 0 {
                 let info = &*(l_param.0 as *const MSLLHOOKSTRUCT);
@@ -50,7 +62,7 @@ unsafe extern "system" fn low_level_mouse_proc(
                     LPARAM(pack_coord(info.pt.y) as isize),
                 );
             }
-        } else if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN)
+        } else if (msg == WM_LBUTTONDOWN || msg == WM_MBUTTONDOWN)
             && OVERLAY_VISIBLE.load(Ordering::Relaxed)
         {
             let host_raw = HOST_HWND_RAW.load(Ordering::Relaxed);

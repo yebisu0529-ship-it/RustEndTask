@@ -310,6 +310,8 @@ pub fn uninstall() -> CliResult<UninstallReport> {
         }
     }
     let _ = fs::remove_file(&mpath);
+    let _ = fs::remove_file(root.join("ret-host.log"));
+    let _ = fs::remove_file(root.join("ret-host.log.1"));
     if manifest.bin_dir.exists() {
         let _ = fs::remove_dir(&manifest.bin_dir);
     }

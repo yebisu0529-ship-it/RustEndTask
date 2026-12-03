@@ -51,10 +51,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
+use crate::diag::log_line;
 use crate::error::{CliError, CliResult, Context};
 use crate::hook::{
     unpack_coord, HookGuard, HOOK_PAUSED, OVERLAY_VISIBLE, WM_RET_ANY_BUTTON_DOWN,
-    WM_RET_RIGHT_CLICK_UP,
+    WM_RET_RIGHT_CLICK_DOWN, WM_RET_RIGHT_CLICK_UP,
 };
 use crate::i18n_win::detect_windows_ui_language;
 use crate::install::{is_startup_enabled, set_startup_enabled};
@@ -62,13 +63,27 @@ use crate::killer::kill_pids;
 use crate::overlay_ui::OverlayWindow;
 use crate::reg::wide_null;
 use crate::win_probe::{
-    find_jump_list_popup, is_point_on_taskbar, monitor_info_for_point, spawn_uia_worker,
-    ProbeRequest, ProbeResult,
+    find_jump_list_popup, is_point_on_taskbar, is_window_cloaked, monitor_info_for_point,
+    spawn_uia_worker, ProbeKind, ProbeRequest, ProbeResult,
 };
 
 pub const HOST_MUTEX_NAME: &str = r"Local\RustEndTaskHost_v1";
 pub const HOST_STOP_EVENT: &str = r"Local\RustEndTask_Stop_v1";
 pub const HOST_READY_EVENT: &str = r"Local\RustEndTask_Ready_v1";
+
+fn scoped_kernel_name(base: &str) -> String {
+    match std::env::var("RET_INSTALL_DIR") {
+        Ok(dir) if !dir.trim().is_empty() => {
+            let mut hash: u64 = 0xcbf29ce484222325;
+            for b in dir.to_ascii_lowercase().bytes() {
+                hash ^= b as u64;
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+            format!("{base}_{hash:016x}")
+        }
+        _ => base.to_string(),
+    }
+}
 
 const HOST_WND_CLASS: &str = "RustEndTaskHostWindow_v1";
 const WM_RET_PROBE_DONE: u32 = WM_APP + 12;
@@ -106,7 +121,8 @@ fn close(h: HANDLE) {
 }
 
 pub fn host_state() -> HostState {
-    let wide = wide_null(HOST_MUTEX_NAME);
+    let name = scoped_kernel_name(HOST_MUTEX_NAME);
+    let wide = wide_null(&name);
     match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(wide.as_ptr())) } {
         Ok(h) => {
             close(h);
@@ -124,7 +140,8 @@ pub fn host_state() -> HostState {
 }
 
 pub fn is_host_ready() -> bool {
-    let wide = wide_null(HOST_READY_EVENT);
+    let name = scoped_kernel_name(HOST_READY_EVENT);
+    let wide = wide_null(&name);
     let Ok(h) = (unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(wide.as_ptr())) })
     else {
         return false;
@@ -154,7 +171,7 @@ struct HostSignal {
 
 impl HostSignal {
     fn claim() -> CliResult<Self> {
-        let m_w = wide_null(HOST_MUTEX_NAME);
+        let m_w = wide_null(&scoped_kernel_name(HOST_MUTEX_NAME));
         let mutex = unsafe { CreateMutexW(None, false, PCWSTR(m_w.as_ptr())) }
             .context(|| "CreateMutexW failed".to_string())?;
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
@@ -162,7 +179,7 @@ impl HostSignal {
             return Err(CliError::new("ret-host is already running"));
         }
 
-        let s_w = wide_null(HOST_STOP_EVENT);
+        let s_w = wide_null(&scoped_kernel_name(HOST_STOP_EVENT));
         let stop = match unsafe { CreateEventW(None, true, false, PCWSTR(s_w.as_ptr())) } {
             Ok(h) => {
                 let _ = unsafe { ResetEvent(h) };
@@ -174,7 +191,7 @@ impl HostSignal {
             }
         };
 
-        let rd_w = wide_null(HOST_READY_EVENT);
+        let rd_w = wide_null(&scoped_kernel_name(HOST_READY_EVENT));
         let ready = match unsafe { CreateEventW(None, true, false, PCWSTR(rd_w.as_ptr())) } {
             Ok(h) => {
                 let _ = unsafe { ResetEvent(h) };
@@ -230,20 +247,30 @@ struct ShownMeta {
     shown_at: Instant,
 }
 
+struct PreCaptureMeta {
+    x: i32,
+    y: i32,
+    tb_hwnd: isize,
+    tb_rect: Rect,
+    at: Instant,
+}
+
 struct HostContext {
     lang: Language,
     overlay: OverlayWindow,
     state: OverlayState,
     shown_meta: Option<ShownMeta>,
+    last_rdown_tb: Option<PreCaptureMeta>,
     latest_req_id: Arc<AtomicU64>,
     probe_tx: mpsc::SyncSender<ProbeRequest>,
     probe_results: Arc<Mutex<VecDeque<ProbeResult>>>,
 }
 
 impl HostContext {
-    fn dismiss_overlay(&mut self, host_hwnd: HWND) {
+    fn dismiss_overlay(&mut self, host_hwnd: HWND, reason: &str) {
         self.shown_meta = None;
         if self.state.is_visible() {
+            log_line(&format!("dismiss reason={reason}"));
             self.overlay.hide();
             self.state.on_dismiss();
             OVERLAY_VISIBLE.store(false, Ordering::Release);
@@ -461,19 +488,66 @@ unsafe extern "system" fn host_wnd_proc(
     let ctx = &mut *ptr;
 
     match msg {
+        WM_RET_RIGHT_CLICK_DOWN => {
+            let x = unpack_coord(wparam.0);
+            let y = unpack_coord(lparam.0 as usize);
+            if let OverlayState::Visible { overlay_rect, .. } = &ctx.state {
+                if !overlay_rect.contains(x, y) {
+                    ctx.dismiss_overlay(hwnd, "rdown_outside");
+                }
+            }
+            if let Some((tb_hwnd, tb_rect)) = is_point_on_taskbar(x, y) {
+                log_line(&format!(
+                    "rdown ({x},{y}) tb_hwnd=0x{tb_hwnd:X} tb=({},{},{},{})",
+                    tb_rect.left, tb_rect.top, tb_rect.right, tb_rect.bottom
+                ));
+                ctx.last_rdown_tb = Some(PreCaptureMeta {
+                    x,
+                    y,
+                    tb_hwnd,
+                    tb_rect,
+                    at: Instant::now(),
+                });
+                let _ = ctx.probe_tx.try_send(ProbeRequest {
+                    kind: ProbeKind::PreCapture,
+                    req_id: 0,
+                    click_x: x,
+                    click_y: y,
+                    taskbar_hwnd: tb_hwnd,
+                    taskbar_rect: tb_rect,
+                    ignore_hwnd: ctx.overlay.hwnd().0 as isize,
+                });
+            } else {
+                ctx.last_rdown_tb = None;
+            }
+            LRESULT(0)
+        }
         WM_RET_RIGHT_CLICK_UP => {
             let x = unpack_coord(wparam.0);
             let y = unpack_coord(lparam.0 as usize);
-            ctx.dismiss_overlay(hwnd);
+            ctx.dismiss_overlay(hwnd, "rup_new_click");
 
-            if let Some(tb_rect) = is_point_on_taskbar(x, y) {
+            let rdown_fallback = ctx.last_rdown_tb.take().and_then(|pre| {
+                let near = (pre.x - x).abs() <= 80 && (pre.y - y).abs() <= 80;
+                let fresh = pre.at.elapsed() <= Duration::from_millis(2500);
+                if near && fresh {
+                    Some((pre.tb_hwnd, pre.tb_rect))
+                } else {
+                    None
+                }
+            });
+
+            if let Some((tb_hwnd, tb_rect)) = is_point_on_taskbar(x, y).or(rdown_fallback) {
                 let req_id = ctx.latest_req_id.fetch_add(1, Ordering::AcqRel) + 1;
                 ctx.state.on_right_click(req_id, x, y);
                 let _ = ctx.probe_tx.try_send(ProbeRequest {
+                    kind: ProbeKind::ShowOnRelease,
                     req_id,
                     click_x: x,
                     click_y: y,
+                    taskbar_hwnd: tb_hwnd,
                     taskbar_rect: tb_rect,
+                    ignore_hwnd: ctx.overlay.hwnd().0 as isize,
                 });
             } else {
                 ctx.latest_req_id.fetch_add(1, Ordering::AcqRel);
@@ -486,7 +560,7 @@ unsafe extern "system" fn host_wnd_proc(
             let y = unpack_coord(lparam.0 as usize);
             if let OverlayState::Visible { overlay_rect, .. } = &ctx.state {
                 if !overlay_rect.contains(x, y) {
-                    ctx.dismiss_overlay(hwnd);
+                    ctx.dismiss_overlay(hwnd, "button_down_outside");
                 }
             }
             LRESULT(0)
@@ -528,6 +602,10 @@ unsafe extern "system" fn host_wnd_proc(
             );
 
             if ctx.state.on_resolved(res.req_id, Some((target, docked, jl_hwnd))) {
+                log_line(&format!(
+                    "show rect=({},{},{},{}) dpi={dpi} jl={:?} label={label}",
+                    docked.left, docked.top, docked.right, docked.bottom, jl_hwnd
+                ));
                 ctx.shown_meta = Some(ShownMeta {
                     click_x: res.click_x,
                     click_y: res.click_y,
@@ -554,9 +632,10 @@ unsafe extern "system" fn host_wnd_proc(
                 } => Some((target.root_pids.clone(), *jump_list_hwnd)),
                 _ => None,
             };
-            ctx.dismiss_overlay(hwnd);
+            ctx.dismiss_overlay(hwnd, "clicked");
 
             if let Some((pids, jl_hwnd)) = click_info {
+                log_line(&format!("kill triggered pids={pids:?}"));
                 if let Some(jl) = jl_hwnd {
                     let jh = HWND(jl as *mut std::ffi::c_void);
                     if IsWindow(jh).as_bool() && IsWindowVisible(jh).as_bool() {
@@ -572,8 +651,13 @@ unsafe extern "system" fn host_wnd_proc(
         WM_TIMER => {
             if wparam.0 == TIMER_WATCH_POPUP {
                 let esc_down = (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0;
-                let mut should_hide = esc_down;
+                let mut hide_reason: Option<&'static str> = if esc_down {
+                    Some("esc_key")
+                } else {
+                    None
+                };
                 let mut redock: Option<(isize, Rect)> = None;
+                let overlay_raw = ctx.overlay.hwnd().0 as isize;
                 if let OverlayState::Visible {
                     jump_list_hwnd,
                     overlay_rect,
@@ -581,9 +665,18 @@ unsafe extern "system" fn host_wnd_proc(
                 } = &mut ctx.state
                 {
                     if let Some(jl) = jump_list_hwnd {
-                        let jh = HWND(*jl as *mut std::ffi::c_void);
-                        if !IsWindow(jh).as_bool() || !IsWindowVisible(jh).as_bool() {
-                            should_hide = true;
+                        let past_grace = ctx
+                            .shown_meta
+                            .as_ref()
+                            .is_none_or(|m| m.shown_at.elapsed() >= Duration::from_millis(300));
+                        if past_grace {
+                            let jh = HWND(*jl as *mut std::ffi::c_void);
+                            if !IsWindow(jh).as_bool()
+                                || !IsWindowVisible(jh).as_bool()
+                                || is_window_cloaked(jh)
+                            {
+                                hide_reason = Some("jl_closed");
+                            }
                         }
                     } else if !esc_down {
                         if let Some(meta) = &ctx.shown_meta {
@@ -592,6 +685,7 @@ unsafe extern "system" fn host_wnd_proc(
                                     meta.click_x,
                                     meta.click_y,
                                     meta.taskbar_rect,
+                                    overlay_raw,
                                 ) {
                                     let docked = compute_docked_rect(
                                         meta.click_x,
@@ -611,10 +705,10 @@ unsafe extern "system" fn host_wnd_proc(
                         }
                     }
                 } else {
-                    should_hide = true;
+                    hide_reason = Some("not_visible");
                 }
-                if should_hide {
-                    ctx.dismiss_overlay(hwnd);
+                if let Some(reason) = hide_reason {
+                    ctx.dismiss_overlay(hwnd, reason);
                 } else if let Some((_, docked)) = redock {
                     if let Some(meta) = &ctx.shown_meta {
                         ctx.overlay.show_at(docked, &meta.label, meta.dpi);
@@ -639,7 +733,7 @@ unsafe extern "system" fn host_wnd_proc(
                     let prev = HOOK_PAUSED.load(Ordering::Acquire);
                     HOOK_PAUSED.store(!prev, Ordering::Release);
                     if !prev {
-                        ctx.dismiss_overlay(hwnd);
+                        ctx.dismiss_overlay(hwnd, "paused");
                     }
                 }
                 IDM_TOGGLE_STARTUP => {
@@ -743,6 +837,7 @@ pub fn run() -> CliResult<ExitCode> {
         overlay,
         state: OverlayState::Hidden,
         shown_meta: None,
+        last_rdown_tb: None,
         latest_req_id,
         probe_tx,
         probe_results,
@@ -758,6 +853,11 @@ pub fn run() -> CliResult<ExitCode> {
 
     let _hook = HookGuard::spawn(host_hwnd)?;
     signals.mark_ready()?;
+    log_line(&format!(
+        "host started pid={} lang={}",
+        unsafe { windows::Win32::System::Threading::GetCurrentProcessId() },
+        lang.tag()
+    ));
 
     let stop_handles = [signals.stop];
     let mut msg = MSG::default();
@@ -802,7 +902,7 @@ pub fn stop_with_timeout(timeout: Duration) -> CliResult<bool> {
     if host_state() == HostState::Stopped {
         return Ok(false);
     }
-    let stop_w = wide_null(HOST_STOP_EVENT);
+    let stop_w = wide_null(&scoped_kernel_name(HOST_STOP_EVENT));
     if let Ok(h) = unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE | windows::Win32::System::Threading::EVENT_MODIFY_STATE, false, PCWSTR(stop_w.as_ptr())) } {
         let _ = unsafe { SetEvent(h) };
         close(h);
