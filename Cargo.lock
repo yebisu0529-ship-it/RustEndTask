@@ -148,7 +148,7 @@ dependencies = [
 
 [[package]]
 name = "ret-app"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "clap",
  "ret-core",
@@ -160,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "ret-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "serde",
 ]

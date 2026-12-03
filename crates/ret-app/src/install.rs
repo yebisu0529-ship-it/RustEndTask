@@ -268,6 +268,7 @@ pub fn uninstall() -> CliResult<UninstallReport> {
     let root = install_root();
     check_safe_path(&root)?;
     let mpath = manifest_path(&root);
+    check_safe_path(&mpath)?;
     if !mpath.is_file() {
         return Err(CliError::new(format!(
             "install manifest not found at {}; refusing unverified cleanup",
@@ -276,49 +277,90 @@ pub fn uninstall() -> CliResult<UninstallReport> {
     }
     let manifest: InstallManifest = serde_json::from_str(&fs::read_to_string(&mpath)?)?;
 
+    // Derive expected layout directly from `root` rather than trusting paths inside the manifest.
+    let canon_root = fs::canonicalize(&root)?;
+    let bin_dir = root.join("bin");
+    check_safe_path(&bin_dir)?;
+    if bin_dir.exists() {
+        let meta = fs::symlink_metadata(&bin_dir)?;
+        if is_reparse_or_link(&meta) || !meta.is_dir() {
+            return Err(CliError::new(format!(
+                "refusing to operate on non-directory or symlink bin dir: {}",
+                bin_dir.display()
+            )));
+        }
+        let canon_bin = fs::canonicalize(&bin_dir)?;
+        if !canon_bin.starts_with(&canon_root) {
+            return Err(CliError::new(format!(
+                "bin dir escapes install root: {}",
+                bin_dir.display()
+            )));
+        }
+    }
+
     let _ = host::stop_with_timeout(Duration::from_secs(4))?;
 
-    let startup_removed = if manifest.startup_registered || is_startup_enabled()? {
+    let host_dst = bin_dir.join("ret-host.exe");
+    let expected_run_cmd = format!("\"{}\"", host_dst.display());
+    let startup_points_here = reg::read_hkcu_string(RUN_KEY, RUN_VALUE)?
+        .is_some_and(|(val, _)| val.trim().eq_ignore_ascii_case(&expected_run_cmd));
+    let startup_removed = if manifest.startup_registered || startup_points_here {
         reg::delete_hkcu_value(RUN_KEY, RUN_VALUE)?
     } else {
         false
     };
-    let path_removed = remove_from_user_path(&manifest.bin_dir)?;
+    let path_removed = remove_from_user_path(&bin_dir)?;
 
     let self_exe = std::env::current_exe().ok();
     let mut deferred_self_file: Option<PathBuf> = None;
     let mut removed_files = 0usize;
 
-    for path in &manifest.files {
+    for path in [bin_dir.join("ret.exe"), host_dst] {
         if path.exists() {
-            let meta = fs::symlink_metadata(path)?;
-            if !is_reparse_or_link(&meta) && path.starts_with(&root) {
+            let meta = fs::symlink_metadata(&path)?;
+            if !is_reparse_or_link(&meta)
+                && meta.is_file()
+                && fs::canonicalize(&path).is_ok_and(|canon| canon.starts_with(&canon_root))
+            {
                 let is_self = self_exe
                     .as_ref()
-                    .is_some_and(|cur| paths_equal_ci(cur, path));
+                    .is_some_and(|cur| paths_equal_ci(cur, &path));
                 if is_self {
                     let old_path = path.with_extension("exe.old");
-                    let _ = fs::remove_file(&old_path);
-                    fs::rename(path, &old_path)?;
+                    if old_path.exists() {
+                        let old_meta = fs::symlink_metadata(&old_path)?;
+                        if !is_reparse_or_link(&old_meta) && old_meta.is_file() {
+                            let _ = fs::remove_file(&old_path);
+                        }
+                    }
+                    fs::rename(&path, &old_path)?;
                     deferred_self_file = Some(old_path);
                     removed_files += 1;
                 } else {
-                    fs::remove_file(path)?;
+                    fs::remove_file(&path)?;
                     removed_files += 1;
                 }
             }
         }
     }
-    let _ = fs::remove_file(&mpath);
-    let _ = fs::remove_file(root.join("ret-host.log"));
-    let _ = fs::remove_file(root.join("ret-host.log.1"));
-    if manifest.bin_dir.exists() {
-        let _ = fs::remove_dir(&manifest.bin_dir);
+
+    for extra in [mpath, root.join("ret-host.log"), root.join("ret-host.log.1")] {
+        if extra.exists() {
+            if let Ok(meta) = fs::symlink_metadata(&extra) {
+                if !is_reparse_or_link(&meta) && meta.is_file() {
+                    let _ = fs::remove_file(&extra);
+                }
+            }
+        }
+    }
+
+    if bin_dir.exists() {
+        let _ = fs::remove_dir(&bin_dir);
     }
     let _ = fs::remove_dir(&root);
 
     if let Some(old_file) = deferred_self_file {
-        schedule_self_delete(&old_file, &manifest.bin_dir, &root);
+        schedule_self_delete(&old_file, &bin_dir, &root);
     }
 
     Ok(UninstallReport {

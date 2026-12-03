@@ -3,6 +3,7 @@ param(
     [string]$InstallDir = ''
 )
 
+$prevErrorAction = $ErrorActionPreference
 $ErrorActionPreference = 'Stop'
 $prevInstallDir = $env:RET_INSTALL_DIR
 
@@ -24,6 +25,7 @@ try {
         throw "ret uninstall failed with exit code $LASTEXITCODE"
     }
 } finally {
+    $ErrorActionPreference = $prevErrorAction
     if ($null -eq $prevInstallDir) {
         Remove-Item Env:RET_INSTALL_DIR -ErrorAction SilentlyContinue
     } else {

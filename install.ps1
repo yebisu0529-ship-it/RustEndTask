@@ -9,8 +9,10 @@ param(
     [switch]$Uninstall
 )
 
+$prevErrorAction = $ErrorActionPreference
+$prevSecurityProtocol = [Net.ServicePointManager]::SecurityProtocol
 $ErrorActionPreference = 'Stop'
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+[Net.ServicePointManager]::SecurityProtocol = $prevSecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 $isJa = ([System.Globalization.CultureInfo]::CurrentUICulture.TwoLetterISOLanguageName -eq 'ja')
 function Decode-Utf8([string]$B64) {
@@ -146,8 +148,14 @@ try {
         }
     }
 
-    Say 'Done! Right-click any running app on your taskbar to use End task.' '5a6M5LqG44GX44G+44GX44Gf77yB44K/44K544Kv44OQ44O85LiK44Gu44Ki44OX44Oq44KS5Y+z44Kv44Oq44OD44Kv44GZ44KL44Go44CM44K/44K544Kv44KS57WC5LqG44CN44GM44GZ44GQ5L2/44GI44G+44GZ44CC'
+    if ($NoStart) {
+        Say "Done! Files installed (ret-host.exe not started due to -NoStart). Run 'ret start' to start monitoring." '5a6M5LqG44GX44G+44GX44Gf44CC44OV44Kh44Kk44Or44KS6YWN572u44GX44G+44GX44Gf77yILU5vU3RhcnQg5oyH5a6a44Gu44Gf44KB5bi46aeQ44OX44Ot44K744K544Gv5pyq6LW35YuV44Gn44GZ77yJ44CC6ZaL5aeL44GZ44KL44Gr44GvIHJldCBzdGFydCDjgpLlrp/ooYzjgZfjgabjgY/jgaDjgZXjgYTjgII='
+    } else {
+        Say 'Done! Right-click any running app on your taskbar to use End task.' '5a6M5LqG44GX44G+44GX44Gf77yB44K/44K544Kv44OQ44O85LiK44Gu44Ki44OX44Oq44KS5Y+z44Kv44Oq44OD44Kv44GZ44KL44Go44CM44K/44K544Kv44KS57WC5LqG44CN44GM44GZ44GQ5L2/44GI44G+44GZ44CC'
+    }
 } finally {
+    $ErrorActionPreference = $prevErrorAction
+    [Net.ServicePointManager]::SecurityProtocol = $prevSecurityProtocol
     [Console]::OutputEncoding = $prevOutEnc
     if ($null -eq $prevInstallDir) {
         Remove-Item Env:RET_INSTALL_DIR -ErrorAction SilentlyContinue

@@ -71,17 +71,26 @@ pub const HOST_MUTEX_NAME: &str = r"Local\RustEndTaskHost_v1";
 pub const HOST_STOP_EVENT: &str = r"Local\RustEndTask_Stop_v1";
 pub const HOST_READY_EVENT: &str = r"Local\RustEndTask_Ready_v1";
 
+fn normalize_root_for_key(path: &Path) -> String {
+    let mut s = path.to_string_lossy().replace('/', "\\");
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        s = stripped.to_string();
+    }
+    s.trim_end_matches('\\').to_ascii_lowercase()
+}
+
 fn scoped_kernel_name(base: &str) -> String {
-    match std::env::var("RET_INSTALL_DIR") {
-        Ok(dir) if !dir.trim().is_empty() => {
-            let mut hash: u64 = 0xcbf29ce484222325;
-            for b in dir.to_ascii_lowercase().bytes() {
-                hash ^= b as u64;
-                hash = hash.wrapping_mul(0x100000001b3);
-            }
-            format!("{base}_{hash:016x}")
+    let current = normalize_root_for_key(&ret_core::paths::install_root());
+    let default = normalize_root_for_key(&ret_core::paths::default_install_root());
+    if current == default {
+        base.to_string()
+    } else {
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for b in current.bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
         }
-        _ => base.to_string(),
+        format!("{base}_{hash:016x}")
     }
 }
 

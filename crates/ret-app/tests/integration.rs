@@ -299,6 +299,113 @@ fn installed_ret_can_uninstall_itself() {
 }
 
 #[test]
+fn installed_ret_in_custom_dir_can_uninstall_without_env_var() {
+    let _lock = HOST_TEST_LOCK.lock().unwrap();
+
+    let temp_root = std::env::temp_dir().join(format!(
+        "ret_custom_uninstall_no_env_{}",
+        std::process::id()
+    ));
+    let _dir_guard = TempDirGuard(temp_root.clone());
+    let _guard = HostStopGuard(temp_root.clone());
+
+    let out = Command::new(ret_bin())
+        .env("RET_INSTALL_DIR", &temp_root)
+        .args(["install", "--no-startup", "--no-path", "--no-start"])
+        .output()
+        .expect("run ret install");
+    assert!(
+        out.status.success(),
+        "install failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let installed_ret = temp_root.join("bin").join("ret.exe");
+    assert!(installed_ret.is_file());
+
+    // Invoke installed ret.exe with RET_INSTALL_DIR explicitly removed; it must auto-detect `temp_root`.
+    let self_uninstall = Command::new(&installed_ret)
+        .env_remove("RET_INSTALL_DIR")
+        .arg("uninstall")
+        .output()
+        .expect("run installed ret.exe uninstall without RET_INSTALL_DIR");
+    assert!(
+        self_uninstall.status.success(),
+        "custom self-uninstall without env var failed: {}",
+        String::from_utf8_lossy(&self_uninstall.stderr)
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline && temp_root.exists() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        !temp_root.exists(),
+        "custom install root should be completely removed without RET_INSTALL_DIR"
+    );
+}
+
+#[test]
+fn uninstall_ignores_tampered_manifest_paths() {
+    let _lock = HOST_TEST_LOCK.lock().unwrap();
+
+    let temp_root =
+        std::env::temp_dir().join(format!("ret_tampered_manifest_{}", std::process::id()));
+    let decoy_dir =
+        std::env::temp_dir().join(format!("ret_tampered_decoy_{}", std::process::id()));
+    let _dir_guard = TempDirGuard(temp_root.clone());
+    let _decoy_guard = TempDirGuard(decoy_dir.clone());
+    let _guard = HostStopGuard(temp_root.clone());
+
+    fs::create_dir_all(&decoy_dir).expect("create decoy dir");
+    let decoy_file = decoy_dir.join("keep-me.txt");
+    fs::write(&decoy_file, b"important").expect("write decoy file");
+
+    let out = Command::new(ret_bin())
+        .env("RET_INSTALL_DIR", &temp_root)
+        .args(["install", "--no-startup", "--no-path", "--no-start"])
+        .output()
+        .expect("run ret install");
+    assert!(
+        out.status.success(),
+        "install failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Overwrite install-manifest.json with out-of-root paths; uninstall must ignore them.
+    let tampered = serde_json::json!({
+        "bin_dir": decoy_dir,
+        "files": [decoy_file, temp_root.join("..").join(decoy_dir.file_name().unwrap()).join("keep-me.txt")],
+        "startup_registered": false,
+        "path_updated": false
+    });
+    fs::write(
+        temp_root.join("install-manifest.json"),
+        serde_json::to_string_pretty(&tampered).unwrap(),
+    )
+    .expect("write tampered manifest");
+
+    let uninstall_out = Command::new(ret_bin())
+        .env("RET_INSTALL_DIR", &temp_root)
+        .arg("uninstall")
+        .output()
+        .expect("run ret uninstall");
+    assert!(
+        uninstall_out.status.success(),
+        "uninstall failed: {}",
+        String::from_utf8_lossy(&uninstall_out.stderr)
+    );
+
+    assert!(
+        decoy_file.is_file(),
+        "decoy file outside install root must never be deleted"
+    );
+    assert!(!temp_root.join("bin").join("ret.exe").exists());
+    assert!(!temp_root.join("bin").join("ret-host.exe").exists());
+    assert!(!temp_root.exists());
+}
+
+#[test]
 fn i18n_and_doctor_cli_json_outputs() {
     let out_auto = Command::new(ret_bin())
         .args(["i18n", "--json"])
