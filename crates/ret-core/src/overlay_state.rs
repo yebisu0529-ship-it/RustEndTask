@@ -1,0 +1,307 @@
+use serde::Serialize;
+
+use crate::matcher::KillTarget;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl Rect {
+    pub fn width(self) -> i32 {
+        (self.right - self.left).max(0)
+    }
+
+    pub fn height(self) -> i32 {
+        (self.bottom - self.top).max(0)
+    }
+
+    pub fn contains(self, x: i32, y: i32) -> bool {
+        x >= self.left && x < self.right && y >= self.top && y < self.bottom
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum TaskbarEdge {
+    Bottom,
+    Top,
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OverlayState {
+    Hidden,
+    Resolving {
+        req_id: u64,
+        click_x: i32,
+        click_y: i32,
+    },
+    Visible {
+        req_id: u64,
+        target: KillTarget,
+        overlay_rect: Rect,
+        jump_list_hwnd: Option<isize>,
+        hovered: bool,
+    },
+}
+
+impl OverlayState {
+    pub fn on_right_click(&mut self, next_req_id: u64, click_x: i32, click_y: i32) {
+        *self = Self::Resolving {
+            req_id: next_req_id,
+            click_x,
+            click_y,
+        };
+    }
+
+    pub fn on_resolved(
+        &mut self,
+        req_id: u64,
+        resolved: Option<(KillTarget, Rect, Option<isize>)>,
+    ) -> bool {
+        let current_id = match self {
+            Self::Resolving { req_id: id, .. } => *id,
+            _ => return false,
+        };
+        if current_id != req_id {
+            return false;
+        }
+        match resolved {
+            Some((target, overlay_rect, jump_list_hwnd)) => {
+                *self = Self::Visible {
+                    req_id,
+                    target,
+                    overlay_rect,
+                    jump_list_hwnd,
+                    hovered: false,
+                };
+                true
+            }
+            None => {
+                *self = Self::Hidden;
+                false
+            }
+        }
+    }
+
+    pub fn on_hover(&mut self, hovered: bool) -> bool {
+        if let Self::Visible {
+            hovered: ref mut cur,
+            ..
+        } = self
+        {
+            if *cur != hovered {
+                *cur = hovered;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn on_dismiss(&mut self) {
+        *self = Self::Hidden;
+    }
+
+    pub fn is_visible(&self) -> bool {
+        matches!(self, Self::Visible { .. })
+    }
+}
+
+pub fn scale_px(px: i32, dpi: u32) -> i32 {
+    let eff_dpi = dpi.max(96) as i64;
+    ((px as i64 * eff_dpi + 48) / 96) as i32
+}
+
+pub fn detect_taskbar_edge(taskbar_rect: Rect, monitor_rect: Rect) -> TaskbarEdge {
+    if taskbar_rect.width() >= taskbar_rect.height() {
+        let dist_top = (taskbar_rect.top - monitor_rect.top).abs();
+        let dist_bottom = (monitor_rect.bottom - taskbar_rect.bottom).abs();
+        if dist_top < dist_bottom {
+            TaskbarEdge::Top
+        } else {
+            TaskbarEdge::Bottom
+        }
+    } else {
+        let dist_left = (taskbar_rect.left - monitor_rect.left).abs();
+        let dist_right = (monitor_rect.right - taskbar_rect.right).abs();
+        if dist_left < dist_right {
+            TaskbarEdge::Left
+        } else {
+            TaskbarEdge::Right
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_docked_rect(
+    click_x: i32,
+    click_y: i32,
+    jump_list_rect: Option<Rect>,
+    taskbar_rect: Rect,
+    monitor_rect: Rect,
+    _work_area: Rect,
+    dpi: u32,
+    label_width_px: i32,
+) -> Rect {
+    let edge = detect_taskbar_edge(taskbar_rect, monitor_rect);
+    let height = scale_px(40, dpi);
+    let gap = scale_px(6, dpi);
+    let min_width = label_width_px.max(scale_px(196, dpi));
+    let mon_w = monitor_rect.width().max(min_width);
+
+    if let Some(jr) = jump_list_rect {
+        let width = jr.width().max(min_width).min(mon_w);
+        let left = jr
+            .left
+            .clamp(monitor_rect.left, (monitor_rect.right - width).max(monitor_rect.left));
+        let above = jr.top - gap - height;
+        let below = jr.bottom + gap;
+        let top = match edge {
+            TaskbarEdge::Top => {
+                if below + height <= monitor_rect.bottom {
+                    below
+                } else {
+                    above
+                }
+            }
+            TaskbarEdge::Bottom | TaskbarEdge::Left | TaskbarEdge::Right => {
+                if above >= monitor_rect.top {
+                    above
+                } else {
+                    below
+                }
+            }
+        }
+        .clamp(monitor_rect.top, (monitor_rect.bottom - height).max(monitor_rect.top));
+
+        return Rect {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        };
+    }
+
+    let width = min_width.min(mon_w);
+    let (raw_left, raw_top) = match edge {
+        TaskbarEdge::Bottom => (click_x - width / 2, taskbar_rect.top - gap - height),
+        TaskbarEdge::Top => (click_x - width / 2, taskbar_rect.bottom + gap),
+        TaskbarEdge::Left => (taskbar_rect.right + gap, click_y - height / 2),
+        TaskbarEdge::Right => (taskbar_rect.left - gap - width, click_y - height / 2),
+    };
+
+    let left = raw_left.clamp(
+        monitor_rect.left,
+        (monitor_rect.right - width).max(monitor_rect.left),
+    );
+    let top = raw_top.clamp(
+        monitor_rect.top,
+        (monitor_rect.bottom - height).max(monitor_rect.top),
+    );
+
+    Rect {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::matcher::MatchTier;
+
+    #[test]
+    fn overlay_fsm_drops_stale_request_ids() {
+        let mut state = OverlayState::Hidden;
+        state.on_right_click(1, 500, 1410);
+        state.on_right_click(2, 600, 1410);
+        let target = KillTarget {
+            display_name: "Notepad".into(),
+            root_pids: vec![123],
+            window_count: 1,
+            match_tier: MatchTier::ExactExePath,
+        };
+        let r = Rect {
+            left: 500,
+            top: 900,
+            right: 720,
+            bottom: 940,
+        };
+        assert!(!state.on_resolved(1, Some((target.clone(), r, None))));
+        assert!(matches!(state, OverlayState::Resolving { req_id: 2, .. }));
+        assert!(state.on_resolved(2, Some((target, r, Some(42)))));
+        assert!(state.is_visible());
+        assert!(state.on_hover(true));
+        assert!(!state.on_hover(true));
+        state.on_dismiss();
+        assert!(!state.is_visible());
+    }
+
+    #[test]
+    fn docks_above_jump_list_and_clamps_on_negative_multi_monitor() {
+        let mon = Rect {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        let tb = Rect {
+            left: -1920,
+            top: 1032,
+            right: 0,
+            bottom: 1080,
+        };
+        let jl = Rect {
+            left: -1800,
+            top: 620,
+            right: -1560,
+            bottom: 1020,
+        };
+        let docked = compute_docked_rect(-1700, 1055, Some(jl), tb, mon, mon, 96, 180);
+        assert_eq!(docked.left, -1800);
+        assert_eq!(docked.width(), 240);
+        assert_eq!(docked.height(), 40);
+        assert_eq!(docked.bottom, 620 - 6);
+    }
+
+    #[test]
+    fn docks_below_when_taskbar_on_top_and_handles_missing_jump_list() {
+        let mon = Rect {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        };
+        let top_tb = Rect {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 48,
+        };
+        let jl = Rect {
+            left: 100,
+            top: 52,
+            right: 340,
+            bottom: 420,
+        };
+        let docked_jl = compute_docked_rect(180, 24, Some(jl), top_tb, mon, mon, 144, 200);
+        assert_eq!(docked_jl.top, 420 + scale_px(6, 144));
+        assert_eq!(docked_jl.height(), scale_px(40, 144));
+
+        let right_tb = Rect {
+            left: 2500,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        };
+        let docked_fallback = compute_docked_rect(2530, 700, None, right_tb, mon, mon, 96, 180);
+        assert!(docked_fallback.right <= right_tb.left);
+        assert!(mon.contains(docked_fallback.left, docked_fallback.top));
+    }
+}
