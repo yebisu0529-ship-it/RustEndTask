@@ -1,4 +1,4 @@
-# RustEndTask (`ret`) v0.1.1
+# RustEndTask (`ret`) v0.1.2
 
 [English](README.md) | **日本語**
 
@@ -31,7 +31,7 @@ irm https://raw.githubusercontent.com/yebisu0529-ship-it/RustEndTask/main/instal
 - `-NoStartup`: Windows 起動時の自動実行登録をスキップ
 - `-NoPath`: ユーザー `PATH` への追加をスキップ
 - `-NoStart`: ファイル配置のみ行い常駐プロセスを起動しない
-- `-Version v0.1.1`: 指定バージョンのリリースを導入
+- `-Version v0.1.2`: 指定バージョンのリリースを導入
 - `-InstallDir <Path>`: インストール先ディレクトリを変更（既定: `%LOCALAPPDATA%\RustEndTask`）
 
 ### アンインストール

@@ -1,4 +1,4 @@
-# RustEndTask (`ret`) v0.1.1
+# RustEndTask (`ret`) v0.1.2
 
 **English** | [日本語](README.ja.md)
 
@@ -31,7 +31,7 @@ This downloads the latest release ZIP from GitHub Releases, verifies its SHA-256
 - `-NoStartup`: skip registering Windows startup autorun
 - `-NoPath`: skip adding `%LOCALAPPDATA%\RustEndTask\bin` to user `PATH`
 - `-NoStart`: install files without starting `ret-host.exe`
-- `-Version v0.1.1`: install a specific release tag
+- `-Version v0.1.2`: install a specific release tag
 - `-InstallDir <Path>`: override install location (default `%LOCALAPPDATA%\RustEndTask`)
 
 ### Uninstall

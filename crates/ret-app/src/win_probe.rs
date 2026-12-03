@@ -8,7 +8,7 @@ use ret_core::matcher::{
     exe_filename, match_taskbar_button, pick_best_hit_rect, KillTarget, RunningWindow,
     TaskbarButton,
 };
-use ret_core::overlay_state::Rect;
+use ret_core::overlay_state::{detect_taskbar_edge, scale_px, Rect, TaskbarEdge};
 use serde::Serialize;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
@@ -478,6 +478,37 @@ pub fn enumerate_running_windows(desc_cache: &mut HashMap<String, Option<String>
     ctx.windows
 }
 
+fn jump_list_probe_points(
+    click_x: i32,
+    click_y: i32,
+    taskbar: Rect,
+    monitor: Rect,
+    dpi: u32,
+) -> [POINT; 2] {
+    let edge = detect_taskbar_edge(taskbar, monitor);
+    [24, 72].map(|offset| {
+        let d = scale_px(offset, dpi);
+        let (x, y) = match edge {
+            TaskbarEdge::Bottom => (click_x, taskbar.top - d),
+            TaskbarEdge::Top => (click_x, taskbar.bottom + d),
+            TaskbarEdge::Left => (taskbar.right + d, click_y),
+            TaskbarEdge::Right => (taskbar.left - d, click_y),
+        };
+        POINT { x, y }
+    })
+}
+
+fn is_known_jump_list_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Xaml_WindowedPopupClass"
+            | "Windows.UI.Core.CoreWindow"
+            | "DV2ControlHost"
+            | "LauncherTipWnd"
+            | "#32768"
+    )
+}
+
 pub fn find_jump_list_popup(
     click_x: i32,
     click_y: i32,
@@ -559,14 +590,7 @@ pub fn find_jump_list_popup(
             return BOOL(1);
         }
 
-        let known_cls = matches!(
-            cls.as_str(),
-            "Xaml_WindowedPopupClass"
-                | "Windows.UI.Core.CoreWindow"
-                | "DV2ControlHost"
-                | "LauncherTipWnd"
-                | "#32768"
-        );
+        let known_cls = is_known_jump_list_class(&cls);
         let class_penalty = if known_cls { 0 } else { 500 };
         let score = dx + (cy - ctx.click_y).abs() as i64 + class_penalty;
         if ctx.best.as_ref().is_none_or(|(best_score, _, _, _, _)| score < *best_score) {
@@ -588,11 +612,26 @@ pub fn find_jump_list_popup(
         ignore_hwnd,
         best: None,
     };
+    let (monitor, _, dpi) = monitor_info_for_point(click_x, click_y);
     unsafe {
-        let _ = EnumWindows(
-            Some(enum_proc),
-            LPARAM((&mut ctx as *mut PopupCtx).cast::<std::ffi::c_void>() as isize),
-        );
+        let context = LPARAM((&mut ctx as *mut PopupCtx).cast::<std::ffi::c_void>() as isize);
+        // Windows 11 shell popups can receive input without appearing in EnumWindows.
+        // The farther point stays beyond the fallback overlay when it is already visible.
+        for point in jump_list_probe_points(click_x, click_y, taskbar_rect, monitor, dpi) {
+            if !monitor.contains(point.x, point.y) {
+                continue;
+            }
+            let root = GetAncestor(WindowFromPoint(point), GA_ROOT);
+            if !root.is_invalid() && is_known_jump_list_class(&window_class_name(root)) {
+                let _ = enum_proc(root, context);
+                if ctx.best.is_some() {
+                    break;
+                }
+            }
+        }
+        if ctx.best.is_none() {
+            let _ = EnumWindows(Some(enum_proc), context);
+        }
     }
     ctx.best.map(|(_, hwnd, rect, cls, exe)| {
         log_line(&format!(
@@ -1007,4 +1046,34 @@ pub fn spawn_uia_worker(
         .expect("failed to spawn ret-uia-worker thread");
 
     tx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probes_inside_the_monitor_beyond_the_fallback_overlay() {
+        let monitor = Rect {
+            left: -2560,
+            top: 0,
+            right: 0,
+            bottom: 1440,
+        };
+        let bottom_bar = Rect {
+            top: 1392,
+            ..monitor
+        };
+        let [near, far] = jump_list_probe_points(-1159, 1416, bottom_bar, monitor, 96);
+        assert_eq!((near.x, near.y), (-1159, 1368));
+        assert_eq!((far.x, far.y), (-1159, 1320));
+
+        let top_bar = Rect {
+            bottom: 48,
+            ..monitor
+        };
+        let [near, far] = jump_list_probe_points(-1159, 24, top_bar, monitor, 144);
+        assert_eq!((near.x, near.y), (-1159, 84));
+        assert_eq!((far.x, far.y), (-1159, 156));
+    }
 }

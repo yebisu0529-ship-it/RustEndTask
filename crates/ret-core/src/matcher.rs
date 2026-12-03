@@ -253,7 +253,7 @@ pub fn match_taskbar_button(
             }
         }
 
-        if tier_hits.is_empty() {
+        if tier_hits.is_empty() && !aid.contains('!') {
             let token = exe_stem(aid);
             if token.chars().count() >= 2 {
                 for w in &killable {
@@ -430,6 +430,28 @@ mod tests {
         assert!(is_protected_process(1400, r"C:\Windows\System32\dwm.exe", 9999));
         assert!(is_protected_process(1500, r"C:\Tools\ret-host.exe", 9999));
         assert!(!is_protected_process(2500, r"C:\Windows\System32\notepad.exe", 9999));
+    }
+
+    #[test]
+    fn packaged_button_with_no_exact_match_does_not_match_a_shared_publisher_token() {
+        let pinned_store = TaskbarButton {
+            automation_id: "Appid: Microsoft.WindowsStore_8wekyb3d8bbwe!App".into(),
+            expanded_appid: Some("Microsoft.WindowsStore_8wekyb3d8bbwe!App".into()),
+            name: "Microsoft Store 固定済み".into(),
+            class_name: "Taskbar.TaskListButtonAutomationPeer".into(),
+            is_task_button: true,
+        };
+        let notepad = win(
+            1,
+            1001,
+            r"C:\Program Files\WindowsApps\Notepad\Notepad.exe",
+            "メモ帳",
+            Some("Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"),
+            Some("Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"),
+            Some("Windows Notepad"),
+        );
+
+        assert!(match_taskbar_button(&pinned_store, &[notepad], 9999).is_none());
     }
 
     #[test]
