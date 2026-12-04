@@ -18,7 +18,7 @@ Right-click any running app icon on the Windows 10 or Windows 11 taskbar, inside
 
 ## vs Windows 11 Built-in End Task
 
-| Capability | Windows 11 Built-in | RustEndTask (`v0.2.0`) |
+| Capability | Windows 11 Built-in | RustEndTask (`v0.2.1`) |
 |---|---|---|
 | Taskbar icon right-click **End task** | Yes | Yes (30 UI locales, full process tree) |
 | Hidden Icons overflow (`^`) tray icons | No | Yes |
@@ -57,7 +57,7 @@ This downloads the latest release ZIP from GitHub Releases, verifies its SHA-256
 - `-NoStartup`: skip registering Windows startup autorun
 - `-NoPath`: skip adding `%LOCALAPPDATA%\RustEndTask\bin` to user `PATH`
 - `-NoStart`: install files without starting `ret-host.exe`
-- `-Version v0.2.0`: install a specific release tag
+- `-Version v0.2.1`: install a specific release tag
 - `-InstallDir <Path>`: override install location (default `%LOCALAPPDATA%\RustEndTask`)
 - `-Uninstall`: uninstall from `-InstallDir` (or default `%LOCALAPPDATA%\RustEndTask`)
 
@@ -119,7 +119,7 @@ ret freeze-guard [--mode prompt|auto-kill|off] [--threshold N] [--countdown N] [
 
 ## Footprint
 
-Approximate `v0.2.0` release binary sizes (`lto = "fat"`, `codegen-units = 1`, `opt-level = 3`, `strip = true`):
+Approximate `v0.2.1` release binary sizes (`lto = "fat"`, `codegen-units = 1`, `opt-level = 3`, `strip = true`):
 
 - `ret-host.exe` (resident tray, hook & Freeze Guard daemon): `~550 KiB`
 - `ret.exe` (CLI & installer): `~1.25 MiB`

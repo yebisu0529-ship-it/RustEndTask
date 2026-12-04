@@ -18,7 +18,7 @@ Windows 10 / 11 のタスクバー上のアプリアイコン、「**隠れた�
 
 ## Windows 11 標準「タスクの終了」との比較
 
-| 機能 | Windows 11 標準 | RustEndTask (`v0.2.0`) |
+| 機能 | Windows 11 標準 | RustEndTask (`v0.2.1`) |
 |---|---|---|
 | タスクバー右クリックでタスク終了 | 対応 | 対応（30言語・プロセスツリーごと終了） |
 | 「隠れたインジケーター」内の常駐アプリ終了 | 非対応 | 対応 |
@@ -57,7 +57,7 @@ irm https://raw.githubusercontent.com/yebisu0529-ship-it/RustEndTask/main/instal
 - `-NoStartup`: Windows 起動時の自動実行登録をスキップ
 - `-NoPath`: ユーザー `PATH` への追加をスキップ
 - `-NoStart`: ファイル配置のみ行い常駐プロセスを起動しない
-- `-Version v0.2.0`: 指定バージョンのリリースを導入
+- `-Version v0.2.1`: 指定バージョンのリリースを導入
 - `-InstallDir <Path>`: インストール先ディレクトリを変更（既定: `%LOCALAPPDATA%\RustEndTask`）
 - `-Uninstall`: `-InstallDir`（または既定先）からアンインストール
 
@@ -119,7 +119,7 @@ ret freeze-guard [--mode prompt|auto-kill|off] [--threshold N] [--countdown N] [
 
 ## バイナリサイズ
 
-`v0.2.0` リリースバイナリの目安サイズ（`lto = "fat"`, `codegen-units = 1`, `opt-level = 3`, `strip = true`）:
+`v0.2.1` リリースバイナリの目安サイズ（`lto = "fat"`, `codegen-units = 1`, `opt-level = 3`, `strip = true`）:
 
 - `ret-host.exe` (常駐トレイ / フック / フリーズ監視本体): `約 550 KiB`
 - `ret.exe` (CLI / インストーラー): `約 1.25 MiB`

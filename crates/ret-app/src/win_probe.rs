@@ -554,6 +554,10 @@ fn is_window_frozen(hwnd: HWND) -> bool {
     false
 }
 
+fn style_supports_window_close(style: u32) -> bool {
+    ((style & (WS_SYSMENU.0 | WS_CAPTION.0)) != 0) && ((style & WS_CHILD.0) == 0)
+}
+
 fn hit_test_window_close_surface(
     x: i32,
     y: i32,
@@ -594,7 +598,7 @@ fn hit_test_window_close_surface(
     let style_hwnd = if is_ghost { target_hwnd } else { root };
     let style = unsafe { GetWindowLongW(style_hwnd, GWL_STYLE) } as u32;
     let ex_style = unsafe { GetWindowLongW(style_hwnd, GWL_EXSTYLE) } as u32;
-    if (style & WS_SYSMENU.0) == 0 || (style & WS_CHILD.0) != 0 {
+    if !style_supports_window_close(style) {
         return None;
     }
     if (ex_style & WS_EX_TOOLWINDOW.0) != 0 && (ex_style & WS_EX_APPWINDOW.0) == 0 {
@@ -1982,393 +1986,147 @@ fn coalesce_probe_batch(
 pub fn spawn_uia_worker(
     latest_req_id: Arc<AtomicU64>,
     on_result: Arc<dyn Fn(ProbeResult) + Send + Sync>,
-) -> mpsc::SyncSender<ProbeRequest> {
+) -> (mpsc::SyncSender<ProbeRequest>, thread::JoinHandle<()>) {
     let (tx, rx) = mpsc::sync_channel::<ProbeRequest>(16);
     let self_pid = unsafe { GetCurrentProcessId() };
 
-    thread::Builder::new()
+    let handle = thread::Builder::new()
         .name("ret-uia-worker".into())
         .spawn(move || {
             let coinit = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
             let should_uninit = coinit.is_ok();
 
-            let uia: Option<IUIAutomation> =
-                unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL) }.ok();
-            let walker: Option<IUIAutomationTreeWalker> =
-                uia.as_ref().and_then(|u| unsafe { u.ControlViewWalker() }.ok());
-            if uia.is_none() {
-                log_line("CoCreateInstance(CUIAutomation) failed");
-            }
-            let mut desc_cache: HashMap<String, VersionInfo> = HashMap::new();
-            let mut cached: Option<CachedPreCapture> = None;
-
-            while let Ok(first) = rx.recv() {
-                let mut drained = Vec::new();
-                while let Ok(newer) = rx.try_recv() {
-                    drained.push(newer);
+            {
+                let uia: Option<IUIAutomation> =
+                    unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL) }.ok();
+                let walker: Option<IUIAutomationTreeWalker> =
+                    uia.as_ref().and_then(|u| unsafe { u.ControlViewWalker() }.ok());
+                if uia.is_none() {
+                    log_line("CoCreateInstance(CUIAutomation) failed");
                 }
-                let req = coalesce_probe_batch(first, drained);
+                let mut desc_cache: HashMap<String, VersionInfo> = HashMap::new();
+                let mut cached: Option<CachedPreCapture> = None;
 
-                match req.kind {
-                    ProbeKind::PreCapture => match req.surface {
-                        ClickSurface::Taskbar => {
-                            let target = resolve_target_once(
-                                &uia,
-                                &walker,
-                                &mut desc_cache,
-                                self_pid,
-                                &req,
-                            );
-                            cached = Some(CachedPreCapture {
-                                surface: ClickSurface::Taskbar,
-                                x: req.click_x,
-                                y: req.click_y,
-                                captured_at: Instant::now(),
-                                target,
-                                tray_icon_name: None,
-                                pre_existing_hwnds: Vec::new(),
-                                unresponsive: false,
-                            });
-                        }
-                        ClickSurface::TrayOverflow => {
-                            let icon_name = hit_test_tray_overflow_icon(
-                                &uia,
-                                req.taskbar_hwnd,
-                                req.taskbar_rect,
-                                req.click_x,
-                                req.click_y,
-                            );
-                            cached = Some(CachedPreCapture {
-                                surface: ClickSurface::TrayOverflow,
-                                x: req.click_x,
-                                y: req.click_y,
-                                captured_at: Instant::now(),
-                                target: None,
-                                tray_icon_name: icon_name,
-                                pre_existing_hwnds: req.pre_existing_hwnds,
-                                unresponsive: false,
-                            });
-                        }
-                        ClickSurface::WindowCloseButton => {
-                            let target_hwnd =
-                                HWND(req.taskbar_hwnd as *mut std::ffi::c_void);
-                            let (target, unresponsive) = match verify_window_close_click(
-                                target_hwnd,
-                                req.click_x,
-                                req.click_y,
-                            ) {
-                                Some(is_unresponsive) => (
-                                    resolve_window_close_target(
-                                        target_hwnd,
-                                        &mut desc_cache,
-                                        self_pid,
-                                    ),
-                                    is_unresponsive,
-                                ),
-                                None => (None, false),
-                            };
-                            cached = Some(CachedPreCapture {
-                                surface: ClickSurface::WindowCloseButton,
-                                x: req.click_x,
-                                y: req.click_y,
-                                captured_at: Instant::now(),
-                                target,
-                                tray_icon_name: None,
-                                pre_existing_hwnds: req.pre_existing_hwnds,
-                                unresponsive,
-                            });
-                        }
-                    },
-                    ProbeKind::ShowOnRelease => {
-                        if req.req_id != latest_req_id.load(Ordering::Acquire) {
-                            continue;
-                        }
+                while let Ok(first) = rx.recv() {
+                    let mut drained = Vec::new();
+                    while let Ok(newer) = rx.try_recv() {
+                        drained.push(newer);
+                    }
+                    let req = coalesce_probe_batch(first, drained);
 
-                        match req.surface {
+                    match req.kind {
+                        ProbeKind::PreCapture => match req.surface {
                             ClickSurface::Taskbar => {
-                                let reused = cached.take().and_then(|c| {
-                                    let same_surface = c.surface == ClickSurface::Taskbar;
-                                    let near = (c.x - req.click_x).abs() <= 80
-                                        && (c.y - req.click_y).abs() <= 80;
-                                    let fresh =
-                                        c.captured_at.elapsed() <= Duration::from_millis(2500);
-                                    if same_surface && near && fresh {
-                                        Some(c.target)
-                                    } else {
-                                        None
-                                    }
+                                let target = resolve_target_once(
+                                    &uia,
+                                    &walker,
+                                    &mut desc_cache,
+                                    self_pid,
+                                    &req,
+                                );
+                                cached = Some(CachedPreCapture {
+                                    surface: ClickSurface::Taskbar,
+                                    x: req.click_x,
+                                    y: req.click_y,
+                                    captured_at: Instant::now(),
+                                    target,
+                                    tray_icon_name: None,
+                                    pre_existing_hwnds: Vec::new(),
+                                    unresponsive: false,
                                 });
-
-                                let target = match reused {
-                                    Some(t) => t,
-                                    None => resolve_target_once(
-                                        &uia,
-                                        &walker,
-                                        &mut desc_cache,
-                                        self_pid,
-                                        &req,
-                                    ),
-                                };
-
-                                let mut jump_list = None;
-                                if target.is_some() {
-                                    let deadline = Instant::now() + Duration::from_millis(240);
-                                    loop {
-                                        if req.req_id != latest_req_id.load(Ordering::Acquire) {
-                                            break;
-                                        }
-                                        if let Some(found) = find_jump_list_popup(
-                                            req.click_x,
-                                            req.click_y,
-                                            req.taskbar_rect,
-                                            req.ignore_hwnd,
-                                        ) {
-                                            jump_list = Some(found);
-                                            break;
-                                        }
-                                        if Instant::now() >= deadline {
-                                            break;
-                                        }
-                                        thread::sleep(Duration::from_millis(20));
-                                    }
-                                    if jump_list.is_none() {
-                                        log_line(
-                                            "jl none within 240ms; docking fallback above taskbar",
-                                        );
-                                    }
-                                }
-
-                                if req.req_id == latest_req_id.load(Ordering::Acquire) {
-                                    on_result(ProbeResult {
-                                        req_id: req.req_id,
-                                        surface: ClickSurface::Taskbar,
-                                        click_x: req.click_x,
-                                        click_y: req.click_y,
-                                        taskbar_rect: req.taskbar_rect,
-                                        target,
-                                        jump_list,
-                                        watch_hwnd: jump_list.map(|(h, _)| h),
-                                        popup_is_menu: jump_list.is_some(),
-                                    });
-                                }
                             }
                             ClickSurface::TrayOverflow => {
-                                let reused = cached.take().and_then(|c| {
-                                    let same_surface = c.surface == ClickSurface::TrayOverflow;
-                                    let near = (c.x - req.click_x).abs() <= 80
-                                        && (c.y - req.click_y).abs() <= 80;
-                                    let fresh =
-                                        c.captured_at.elapsed() <= Duration::from_millis(2500);
-                                    if same_surface && near && fresh {
-                                        Some((c.tray_icon_name, c.pre_existing_hwnds))
-                                    } else {
-                                        None
-                                    }
+                                let icon_name = hit_test_tray_overflow_icon(
+                                    &uia,
+                                    req.taskbar_hwnd,
+                                    req.taskbar_rect,
+                                    req.click_x,
+                                    req.click_y,
+                                );
+                                cached = Some(CachedPreCapture {
+                                    surface: ClickSurface::TrayOverflow,
+                                    x: req.click_x,
+                                    y: req.click_y,
+                                    captured_at: Instant::now(),
+                                    target: None,
+                                    tray_icon_name: icon_name,
+                                    pre_existing_hwnds: req.pre_existing_hwnds,
+                                    unresponsive: false,
                                 });
-
-                                let (icon_name, pre_hwnds) = match reused {
-                                    Some((name_opt, hwnds)) => {
-                                        let h = if hwnds.is_empty() {
-                                            req.pre_existing_hwnds.clone()
-                                        } else {
-                                            hwnds
-                                        };
-                                        (name_opt, h)
-                                    }
-                                    None => (
-                                        hit_test_tray_overflow_icon(
-                                            &uia,
-                                            req.taskbar_hwnd,
-                                            req.taskbar_rect,
-                                            req.click_x,
-                                            req.click_y,
-                                        ),
-                                        req.pre_existing_hwnds.clone(),
-                                    ),
-                                };
-
-                                let mut target: Option<KillTarget> = None;
-                                let mut jump_list: Option<(isize, Rect)> = None;
-                                let mut watch_hwnd: Option<isize> = None;
-                                let mut popup_is_menu = false;
-
-                                // Always poll for a fresh non-protected tray context menu popup,
-                                // even when UIA icon name was empty or omitted.
-                                let mut found_popup: Option<TrayPopupInfo> = None;
-                                let mut saw_protected = false;
-                                let deadline = Instant::now() + Duration::from_millis(280);
-                                loop {
-                                    if req.req_id != latest_req_id.load(Ordering::Acquire) {
-                                        break;
-                                    }
-                                    let (popup, prot) = find_tray_context_menu(
-                                        req.click_x,
-                                        req.click_y,
-                                        req.taskbar_hwnd,
-                                        req.taskbar_rect,
-                                        req.ignore_hwnd,
-                                        &pre_hwnds,
-                                        self_pid,
-                                    );
-                                    if let Some(p) = popup {
-                                        found_popup = Some(p);
-                                        break;
-                                    }
-                                    if prot {
-                                        saw_protected = true;
-                                        break;
-                                    }
-                                    if Instant::now() >= deadline {
-                                        break;
-                                    }
-                                    thread::sleep(Duration::from_millis(20));
-                                }
-
-                                let trimmed_icon = icon_name
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty());
-
-                                if let Some(p) = found_popup {
-                                    let display_name = trimmed_icon
-                                        .map(str::to_string)
-                                        .unwrap_or_else(|| {
-                                            let vinfo =
-                                                cached_version_info(&mut desc_cache, &p.exe_path);
-                                            vinfo
-                                                .file_description
-                                                .or(vinfo.product_name)
-                                                .unwrap_or_else(|| {
-                                                    exe_filename(&p.exe_path).to_string()
-                                                })
-                                        });
-                                    log_line(&format!(
-                                        "tray_popup ok pid={} cls={} exe={} label={}",
-                                        p.pid,
-                                        p.class_name,
-                                        exe_filename(&p.exe_path),
-                                        display_name
-                                    ));
-                                    target = Some(KillTarget {
-                                        display_name,
-                                        root_pids: vec![p.pid],
-                                        window_count: 1,
-                                        match_tier: MatchTier::TrayPopupOwner,
-                                    });
-                                    jump_list = Some((p.hwnd, p.rect));
-                                    watch_hwnd = Some(p.hwnd);
-                                    popup_is_menu = true;
-                                } else if saw_protected {
-                                    log_line(&format!(
-                                        "tray_popup protected_menu ignored label={}",
-                                        trimmed_icon.unwrap_or("")
-                                    ));
-                                } else if let Some(icon_label) = trimmed_icon {
-                                    let windows = enumerate_running_windows(&mut desc_cache);
-                                    let candidates = enumerate_tray_process_candidates(
-                                        &mut desc_cache,
-                                        &windows,
-                                    );
-                                    let matched =
-                                        match_tray_tooltip(icon_label, &candidates, self_pid);
-                                    match &matched {
-                                        Some(t) => {
-                                            log_line(&format!(
-                                                "tray_tooltip ok tier={:?} pids={:?} label={}",
-                                                t.match_tier, t.root_pids, icon_label
-                                            ));
-                                            target = Some(t.clone());
-                                            watch_hwnd = Some(req.taskbar_hwnd);
-                                            popup_is_menu = false;
-                                        }
-                                        None => {
-                                            log_line(&format!(
-                                                "tray_tooltip none label={icon_label}"
-                                            ));
-                                        }
-                                    }
-                                }
-
-                                if req.req_id == latest_req_id.load(Ordering::Acquire) {
-                                    on_result(ProbeResult {
-                                        req_id: req.req_id,
-                                        surface: ClickSurface::TrayOverflow,
-                                        click_x: req.click_x,
-                                        click_y: req.click_y,
-                                        taskbar_rect: req.taskbar_rect,
-                                        target,
-                                        jump_list,
-                                        watch_hwnd,
-                                        popup_is_menu,
-                                    });
-                                }
                             }
                             ClickSurface::WindowCloseButton => {
-                                let reused = cached.take().and_then(|c| {
-                                    let same_surface = c.surface == ClickSurface::WindowCloseButton;
-                                    let near = (c.x - req.click_x).abs() <= 40
-                                        && (c.y - req.click_y).abs() <= 40;
-                                    let fresh =
-                                        c.captured_at.elapsed() <= Duration::from_millis(2500);
-                                    if same_surface && near && fresh {
-                                        Some((c.target, c.pre_existing_hwnds, c.unresponsive))
-                                    } else {
-                                        None
-                                    }
-                                });
-
                                 let target_hwnd =
                                     HWND(req.taskbar_hwnd as *mut std::ffi::c_void);
-                                let (target, pre_hwnds, unresponsive) = match reused {
-                                    Some((t, hwnds, is_unresponsive)) => {
-                                        let h = if hwnds.is_empty() {
-                                            req.pre_existing_hwnds.clone()
-                                        } else {
-                                            hwnds
-                                        };
-                                        (t, h, is_unresponsive)
-                                    }
-                                    None => {
-                                        let (t, is_unresponsive) = match verify_window_close_click(
+                                let (target, unresponsive) = match verify_window_close_click(
+                                    target_hwnd,
+                                    req.click_x,
+                                    req.click_y,
+                                ) {
+                                    Some(is_unresponsive) => (
+                                        resolve_window_close_target(
                                             target_hwnd,
-                                            req.click_x,
-                                            req.click_y,
-                                        ) {
-                                            Some(is_unresponsive) => (
-                                                resolve_window_close_target(
-                                                    target_hwnd,
-                                                    &mut desc_cache,
-                                                    self_pid,
-                                                ),
-                                                is_unresponsive,
-                                            ),
-                                            None => (None, false),
-                                        };
-                                        (t, req.pre_existing_hwnds.clone(), is_unresponsive)
-                                    }
+                                            &mut desc_cache,
+                                            self_pid,
+                                        ),
+                                        is_unresponsive,
+                                    ),
+                                    None => (None, false),
                                 };
+                                cached = Some(CachedPreCapture {
+                                    surface: ClickSurface::WindowCloseButton,
+                                    x: req.click_x,
+                                    y: req.click_y,
+                                    captured_at: Instant::now(),
+                                    target,
+                                    tray_icon_name: None,
+                                    pre_existing_hwnds: req.pre_existing_hwnds,
+                                    unresponsive,
+                                });
+                            }
+                        },
+                        ProbeKind::ShowOnRelease => {
+                            if req.req_id != latest_req_id.load(Ordering::Acquire) {
+                                continue;
+                            }
 
-                                let mut jump_list: Option<(isize, Rect)> = None;
-                                let mut watch_hwnd: Option<isize> = None;
-                                let mut popup_is_menu = false;
-                                let mut close_hung = false;
+                            match req.surface {
+                                ClickSurface::Taskbar => {
+                                    let reused = cached.take().and_then(|c| {
+                                        let same_surface = c.surface == ClickSurface::Taskbar;
+                                        let near = (c.x - req.click_x).abs() <= 80
+                                            && (c.y - req.click_y).abs() <= 80;
+                                        let fresh =
+                                            c.captured_at.elapsed() <= Duration::from_millis(2500);
+                                        if same_surface && near && fresh {
+                                            Some(c.target)
+                                        } else {
+                                            None
+                                        }
+                                    });
 
-                                if target.is_some() {
-                                    close_hung = unresponsive
-                                        || unsafe { IsHungAppWindow(target_hwnd) }.as_bool();
-                                    if !close_hung {
-                                        let deadline =
-                                            Instant::now() + Duration::from_millis(140);
+                                    let target = match reused {
+                                        Some(t) => t,
+                                        None => resolve_target_once(
+                                            &uia,
+                                            &walker,
+                                            &mut desc_cache,
+                                            self_pid,
+                                            &req,
+                                        ),
+                                    };
+
+                                    let mut jump_list = None;
+                                    if target.is_some() {
+                                        let deadline = Instant::now() + Duration::from_millis(240);
                                         loop {
                                             if req.req_id != latest_req_id.load(Ordering::Acquire) {
                                                 break;
                                             }
-                                            if let Some(found) = find_close_button_system_menu(
+                                            if let Some(found) = find_jump_list_popup(
                                                 req.click_x,
                                                 req.click_y,
-                                                req.taskbar_hwnd,
+                                                req.taskbar_rect,
                                                 req.ignore_hwnd,
-                                                &pre_hwnds,
                                             ) {
                                                 jump_list = Some(found);
                                                 break;
@@ -2378,34 +2136,282 @@ pub fn spawn_uia_worker(
                                             }
                                             thread::sleep(Duration::from_millis(20));
                                         }
+                                        if jump_list.is_none() {
+                                            log_line(
+                                                "jl none within 240ms; docking fallback above taskbar",
+                                            );
+                                        }
                                     }
-                                    if let Some((menu_hwnd, _)) = jump_list {
-                                        watch_hwnd = Some(menu_hwnd);
-                                        popup_is_menu = true;
-                                    } else {
-                                        watch_hwnd = Some(req.taskbar_hwnd);
-                                        popup_is_menu = false;
+
+                                    if req.req_id == latest_req_id.load(Ordering::Acquire) {
+                                        on_result(ProbeResult {
+                                            req_id: req.req_id,
+                                            surface: ClickSurface::Taskbar,
+                                            click_x: req.click_x,
+                                            click_y: req.click_y,
+                                            taskbar_rect: req.taskbar_rect,
+                                            target,
+                                            jump_list,
+                                            watch_hwnd: jump_list.map(|(h, _)| h),
+                                            popup_is_menu: jump_list.is_some(),
+                                        });
                                     }
                                 }
-
-                                if req.req_id == latest_req_id.load(Ordering::Acquire) {
-                                    if let Some(ref t) = target {
-                                        log_line(&format!(
-                                            "close_btn ok pids={:?} hung={close_hung} menu={:?} title={}",
-                                            t.root_pids, jump_list, t.display_name
-                                        ));
-                                    }
-                                    on_result(ProbeResult {
-                                        req_id: req.req_id,
-                                        surface: ClickSurface::WindowCloseButton,
-                                        click_x: req.click_x,
-                                        click_y: req.click_y,
-                                        taskbar_rect: req.taskbar_rect,
-                                        target,
-                                        jump_list,
-                                        watch_hwnd,
-                                        popup_is_menu,
+                                ClickSurface::TrayOverflow => {
+                                    let reused = cached.take().and_then(|c| {
+                                        let same_surface = c.surface == ClickSurface::TrayOverflow;
+                                        let near = (c.x - req.click_x).abs() <= 80
+                                            && (c.y - req.click_y).abs() <= 80;
+                                        let fresh =
+                                            c.captured_at.elapsed() <= Duration::from_millis(2500);
+                                        if same_surface && near && fresh {
+                                            Some((c.tray_icon_name, c.pre_existing_hwnds))
+                                        } else {
+                                            None
+                                        }
                                     });
+
+                                    let (icon_name, pre_hwnds) = match reused {
+                                        Some((name_opt, hwnds)) => {
+                                            let h = if hwnds.is_empty() {
+                                                req.pre_existing_hwnds.clone()
+                                            } else {
+                                                hwnds
+                                            };
+                                            (name_opt, h)
+                                        }
+                                        None => (
+                                            hit_test_tray_overflow_icon(
+                                                &uia,
+                                                req.taskbar_hwnd,
+                                                req.taskbar_rect,
+                                                req.click_x,
+                                                req.click_y,
+                                            ),
+                                            req.pre_existing_hwnds.clone(),
+                                        ),
+                                    };
+
+                                    let mut target: Option<KillTarget> = None;
+                                    let mut jump_list: Option<(isize, Rect)> = None;
+                                    let mut watch_hwnd: Option<isize> = None;
+                                    let mut popup_is_menu = false;
+
+                                    // Always poll for a fresh non-protected tray context menu popup,
+                                    // even when UIA icon name was empty or omitted.
+                                    let mut found_popup: Option<TrayPopupInfo> = None;
+                                    let mut saw_protected = false;
+                                    let deadline = Instant::now() + Duration::from_millis(360);
+                                    loop {
+                                        if req.req_id != latest_req_id.load(Ordering::Acquire) {
+                                            break;
+                                        }
+                                        let (popup, prot) = find_tray_context_menu(
+                                            req.click_x,
+                                            req.click_y,
+                                            req.taskbar_hwnd,
+                                            req.taskbar_rect,
+                                            req.ignore_hwnd,
+                                            &pre_hwnds,
+                                            self_pid,
+                                        );
+                                        if let Some(p) = popup {
+                                            found_popup = Some(p);
+                                            break;
+                                        }
+                                        if prot {
+                                            saw_protected = true;
+                                            break;
+                                        }
+                                        if Instant::now() >= deadline {
+                                            break;
+                                        }
+                                        thread::sleep(Duration::from_millis(20));
+                                    }
+
+                                    let trimmed_icon = icon_name
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty());
+
+                                    if let Some(p) = found_popup {
+                                        let display_name = trimmed_icon
+                                            .map(str::to_string)
+                                            .unwrap_or_else(|| {
+                                                let vinfo =
+                                                    cached_version_info(&mut desc_cache, &p.exe_path);
+                                                vinfo
+                                                    .file_description
+                                                    .or(vinfo.product_name)
+                                                    .unwrap_or_else(|| {
+                                                        exe_filename(&p.exe_path).to_string()
+                                                    })
+                                            });
+                                        log_line(&format!(
+                                            "tray_popup ok pid={} cls={} exe={} label={}",
+                                            p.pid,
+                                            p.class_name,
+                                            exe_filename(&p.exe_path),
+                                            display_name
+                                        ));
+                                        target = Some(KillTarget {
+                                            display_name,
+                                            root_pids: vec![p.pid],
+                                            window_count: 1,
+                                            match_tier: MatchTier::TrayPopupOwner,
+                                        });
+                                        jump_list = Some((p.hwnd, p.rect));
+                                        watch_hwnd = Some(p.hwnd);
+                                        popup_is_menu = true;
+                                    } else if saw_protected {
+                                        log_line(&format!(
+                                            "tray_popup protected_menu ignored label={}",
+                                            trimmed_icon.unwrap_or("")
+                                        ));
+                                    } else if let Some(icon_label) = trimmed_icon {
+                                        let windows = enumerate_running_windows(&mut desc_cache);
+                                        let candidates = enumerate_tray_process_candidates(
+                                            &mut desc_cache,
+                                            &windows,
+                                        );
+                                        let matched =
+                                            match_tray_tooltip(icon_label, &candidates, self_pid);
+                                        match &matched {
+                                            Some(t) => {
+                                                log_line(&format!(
+                                                    "tray_tooltip ok tier={:?} pids={:?} label={}",
+                                                    t.match_tier, t.root_pids, icon_label
+                                                ));
+                                                target = Some(t.clone());
+                                                watch_hwnd = Some(req.taskbar_hwnd);
+                                                popup_is_menu = false;
+                                            }
+                                            None => {
+                                                log_line(&format!(
+                                                    "tray_tooltip none label={icon_label}"
+                                                ));
+                                            }
+                                        }
+                                    }
+
+                                    if req.req_id == latest_req_id.load(Ordering::Acquire) {
+                                        on_result(ProbeResult {
+                                            req_id: req.req_id,
+                                            surface: ClickSurface::TrayOverflow,
+                                            click_x: req.click_x,
+                                            click_y: req.click_y,
+                                            taskbar_rect: req.taskbar_rect,
+                                            target,
+                                            jump_list,
+                                            watch_hwnd,
+                                            popup_is_menu,
+                                        });
+                                    }
+                                }
+                                ClickSurface::WindowCloseButton => {
+                                    let reused = cached.take().and_then(|c| {
+                                        let same_surface = c.surface == ClickSurface::WindowCloseButton;
+                                        let near = (c.x - req.click_x).abs() <= 40
+                                            && (c.y - req.click_y).abs() <= 40;
+                                        let fresh =
+                                            c.captured_at.elapsed() <= Duration::from_millis(2500);
+                                        if same_surface && near && fresh {
+                                            Some((c.target, c.pre_existing_hwnds, c.unresponsive))
+                                        } else {
+                                            None
+                                        }
+                                    });
+
+                                    let target_hwnd =
+                                        HWND(req.taskbar_hwnd as *mut std::ffi::c_void);
+                                    let (target, pre_hwnds, unresponsive) = match reused {
+                                        Some((t, hwnds, is_unresponsive)) => {
+                                            let h = if hwnds.is_empty() {
+                                                req.pre_existing_hwnds.clone()
+                                            } else {
+                                                hwnds
+                                            };
+                                            (t, h, is_unresponsive)
+                                        }
+                                        None => {
+                                            let (t, is_unresponsive) = match verify_window_close_click(
+                                                target_hwnd,
+                                                req.click_x,
+                                                req.click_y,
+                                            ) {
+                                                Some(is_unresponsive) => (
+                                                    resolve_window_close_target(
+                                                        target_hwnd,
+                                                        &mut desc_cache,
+                                                        self_pid,
+                                                    ),
+                                                    is_unresponsive,
+                                                ),
+                                                None => (None, false),
+                                            };
+                                            (t, req.pre_existing_hwnds.clone(), is_unresponsive)
+                                        }
+                                    };
+
+                                    let mut jump_list: Option<(isize, Rect)> = None;
+                                    let mut watch_hwnd: Option<isize> = None;
+                                    let mut popup_is_menu = false;
+                                    let mut close_hung = false;
+
+                                    if target.is_some() {
+                                        close_hung = unresponsive
+                                            || unsafe { IsHungAppWindow(target_hwnd) }.as_bool();
+                                        if !close_hung {
+                                            let deadline =
+                                                Instant::now() + Duration::from_millis(140);
+                                            loop {
+                                                if req.req_id != latest_req_id.load(Ordering::Acquire) {
+                                                    break;
+                                                }
+                                                if let Some(found) = find_close_button_system_menu(
+                                                    req.click_x,
+                                                    req.click_y,
+                                                    req.taskbar_hwnd,
+                                                    req.ignore_hwnd,
+                                                    &pre_hwnds,
+                                                ) {
+                                                    jump_list = Some(found);
+                                                    break;
+                                                }
+                                                if Instant::now() >= deadline {
+                                                    break;
+                                                }
+                                                thread::sleep(Duration::from_millis(20));
+                                            }
+                                        }
+                                        if let Some((menu_hwnd, _)) = jump_list {
+                                            watch_hwnd = Some(menu_hwnd);
+                                            popup_is_menu = true;
+                                        } else {
+                                            watch_hwnd = Some(req.taskbar_hwnd);
+                                            popup_is_menu = false;
+                                        }
+                                    }
+
+                                    if req.req_id == latest_req_id.load(Ordering::Acquire) {
+                                        if let Some(ref t) = target {
+                                            log_line(&format!(
+                                                "close_btn ok pids={:?} hung={close_hung} menu={:?} title={}",
+                                                t.root_pids, jump_list, t.display_name
+                                            ));
+                                        }
+                                        on_result(ProbeResult {
+                                            req_id: req.req_id,
+                                            surface: ClickSurface::WindowCloseButton,
+                                            click_x: req.click_x,
+                                            click_y: req.click_y,
+                                            taskbar_rect: req.taskbar_rect,
+                                            target,
+                                            jump_list,
+                                            watch_hwnd,
+                                            popup_is_menu,
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -2419,7 +2425,7 @@ pub fn spawn_uia_worker(
         })
         .expect("failed to spawn ret-uia-worker thread");
 
-    tx
+    (tx, handle)
 }
 
 #[cfg(test)]
@@ -2502,5 +2508,15 @@ mod tests {
         );
         assert_eq!(picked.kind, ProbeKind::PreCapture);
         assert_eq!(picked.click_x, 20);
+    }
+
+    #[test]
+    fn style_supports_window_close_accepts_win32_and_electron_custom_titlebars() {
+        assert!(style_supports_window_close(0x17CF0000)); // Chrome / Win32 with WS_SYSMENU | WS_CAPTION
+        assert!(style_supports_window_close(0x15C70000)); // T3 Code / Electron custom titlebar (WS_CAPTION without WS_SYSMENU)
+        assert!(style_supports_window_close(0x14C70000)); // Cursor / Electron non-maximized
+        assert!(!style_supports_window_close(0x14020000)); // Floating popup widget without caption/sysmenu
+        assert!(!style_supports_window_close(0x94000000)); // Borderless overlay widget
+        assert!(!style_supports_window_close(0x40CF0000)); // Child window even with caption/sysmenu
     }
 }

@@ -46,15 +46,16 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetWindowLongPtrW,
-    IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadIconW,
-    MsgWaitForMultipleObjects, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage,
-    GWLP_USERDATA, HICON, ICONINFO, IDI_APPLICATION, MF_CHECKED, MF_GRAYED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE, QS_ALLINPUT, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_DESTROY, WM_ENDSESSION,
-    WM_LBUTTONUP, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
+    AppendMenuW, ChangeWindowMessageFilterEx, CreateIconIndirect, CreatePopupMenu,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
+    GetCursorPos, GetWindowLongPtrW, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
+    KillTimer, LoadIconW, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, TrackPopupMenu,
+    TranslateMessage, GWLP_USERDATA, HICON, ICONINFO, IDI_APPLICATION, MF_CHECKED, MF_GRAYED,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MSGFLT_ALLOW, PM_REMOVE, QS_ALLINPUT,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_COMMAND,
+    WM_DESTROY, WM_ENDSESSION, WM_LBUTTONUP, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSEXW, WS_OVERLAPPED,
 };
 
 use crate::config::{config_mtime, load_config, save_config};
@@ -1138,6 +1139,10 @@ pub fn run() -> CliResult<ExitCode> {
         )
     }?;
 
+    unsafe {
+        let _ = ChangeWindowMessageFilterEx(host_hwnd, WM_RET_TRAY, MSGFLT_ALLOW, None);
+    }
+
     let overlay = OverlayWindow::create(host_hwnd, WM_RET_OVERLAY_CLICK, lang)?;
     let freeze_card = FreezeCardWindow::create(host_hwnd, WM_RET_FREEZE_ACTION, lang)?;
     let started = Instant::now();
@@ -1149,7 +1154,7 @@ pub fn run() -> CliResult<ExitCode> {
 
     let results_cb = Arc::clone(&probe_results);
     let hwnd_raw = host_hwnd.0 as isize;
-    let probe_tx = spawn_uia_worker(
+    let (probe_tx, uia_worker) = spawn_uia_worker(
         Arc::clone(&latest_req_id),
         Arc::new(move |res| {
             if let Ok(mut q) = results_cb.lock() {
@@ -1262,7 +1267,7 @@ pub fn run() -> CliResult<ExitCode> {
         let _ = add_tray_icon(host_hwnd, icon, lang.strings().tray_tooltip);
     }
 
-    let _hook = HookGuard::spawn(host_hwnd)?;
+    let hook_guard = HookGuard::spawn(host_hwnd)?;
     signals.mark_ready()?;
     log_line(&format!(
         "host started pid={} lang={}",
@@ -1291,6 +1296,8 @@ pub fn run() -> CliResult<ExitCode> {
         }
     }
 
+    drop(hook_guard);
+
     watchdog_stop.store(true, Ordering::Release);
     if let Some(handle) = freeze_watchdog {
         let _ = handle.join();
@@ -1303,6 +1310,7 @@ pub fn run() -> CliResult<ExitCode> {
         let _ = DestroyWindow(host_hwnd);
         drop(Box::from_raw(ctx_ptr));
     }
+    let _ = uia_worker.join();
     if let Some((icon, owned)) = tray_icon {
         if owned {
             unsafe {
@@ -1315,13 +1323,33 @@ pub fn run() -> CliResult<ExitCode> {
 }
 
 pub fn stop_with_timeout(timeout: Duration) -> CliResult<bool> {
-    if host_state() == HostState::Stopped {
-        return Ok(false);
+    match host_state() {
+        HostState::Stopped => return Ok(false),
+        HostState::RunningOtherIntegrity => {
+            return Err(CliError::new(
+                "ret-host is running elevated (Administrator); stop or reinstall from an elevated PowerShell",
+            ));
+        }
+        HostState::Running => {}
     }
     let stop_w = wide_null(&scoped_kernel_name(HOST_STOP_EVENT));
-    if let Ok(h) = unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE | windows::Win32::System::Threading::EVENT_MODIFY_STATE, false, PCWSTR(stop_w.as_ptr())) } {
-        let _ = unsafe { SetEvent(h) };
-        close(h);
+    match unsafe {
+        OpenEventW(
+            SYNCHRONIZATION_SYNCHRONIZE | windows::Win32::System::Threading::EVENT_MODIFY_STATE,
+            false,
+            PCWSTR(stop_w.as_ptr()),
+        )
+    } {
+        Ok(h) => {
+            let _ = unsafe { SetEvent(h) };
+            close(h);
+        }
+        Err(_) if unsafe { GetLastError() } == ERROR_ACCESS_DENIED => {
+            return Err(CliError::new(
+                "ret-host is running elevated (Administrator); stop or reinstall from an elevated PowerShell",
+            ));
+        }
+        Err(_) => {}
     }
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {

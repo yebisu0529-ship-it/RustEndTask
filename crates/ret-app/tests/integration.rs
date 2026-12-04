@@ -200,7 +200,12 @@ fn host_daemon_lifecycle_and_single_instance_mutex() {
         .output()
         .expect("run ret stop");
     assert!(stop_out.status.success());
-    let _ = host1.wait();
+    let host_status = host1.wait().expect("wait for ret-host exit");
+    assert_eq!(
+        host_status.code(),
+        Some(0),
+        "ret-host should exit cleanly with code 0 after ret stop, got: {host_status:?}"
+    );
 
     let after = Command::new(ret_bin())
         .env("RET_INSTALL_DIR", &temp_root)
