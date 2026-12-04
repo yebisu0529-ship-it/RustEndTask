@@ -448,3 +448,69 @@ fn i18n_and_doctor_cli_json_outputs() {
     assert!(probe_val["running_window_count"].is_u64());
     assert!(probe_val["buttons"].is_array());
 }
+
+#[test]
+fn freeze_guard_cli_persists_config_in_custom_install_dir() {
+    let _lock = HOST_TEST_LOCK.lock().unwrap();
+    let temp_root =
+        std::env::temp_dir().join(format!("ret_freeze_cfg_test_{}", std::process::id()));
+    let _dir_guard = TempDirGuard(temp_root.clone());
+
+    let set_out = Command::new(ret_bin())
+        .env("RET_INSTALL_DIR", &temp_root)
+        .args([
+            "freeze-guard",
+            "--mode",
+            "auto-kill",
+            "--threshold",
+            "6",
+            "--countdown",
+            "3",
+            "--snooze",
+            "45",
+            "--ignore-exe",
+            "Game.exe",
+            "--json",
+        ])
+        .output()
+        .expect("run ret freeze-guard set");
+    assert!(
+        set_out.status.success(),
+        "freeze-guard set failed: {}",
+        String::from_utf8_lossy(&set_out.stderr)
+    );
+    let cfg_val: Value = serde_json::from_slice(&set_out.stdout).expect("freeze-guard json");
+    assert_eq!(cfg_val["mode"], "auto_kill");
+    assert_eq!(cfg_val["threshold_secs"], 6);
+    assert_eq!(cfg_val["auto_kill_countdown_secs"], 3);
+    assert_eq!(cfg_val["snooze_secs"], 45);
+    assert_eq!(cfg_val["ignored_exes"], serde_json::json!(["game.exe"]));
+    assert!(temp_root.join("config.json").is_file());
+
+    let status_out = Command::new(ret_bin())
+        .env("RET_INSTALL_DIR", &temp_root)
+        .args(["status", "--json"])
+        .output()
+        .expect("ret status --json");
+    assert!(status_out.status.success());
+    let status_val: Value = serde_json::from_slice(&status_out.stdout).expect("status json");
+    assert_eq!(status_val["freeze_guard"]["mode"], "auto_kill");
+    assert_eq!(status_val["freeze_guard"]["threshold_secs"], 6);
+
+    let unignore_out = Command::new(ret_bin())
+        .env("RET_INSTALL_DIR", &temp_root)
+        .args([
+            "freeze-guard",
+            "--mode",
+            "prompt",
+            "--unignore-exe",
+            "GAME.EXE",
+            "--json",
+        ])
+        .output()
+        .expect("run ret freeze-guard unignore");
+    assert!(unignore_out.status.success());
+    let next_val: Value = serde_json::from_slice(&unignore_out.stdout).expect("unignore json");
+    assert_eq!(next_val["mode"], "prompt");
+    assert_eq!(next_val["ignored_exes"], serde_json::json!([]));
+}

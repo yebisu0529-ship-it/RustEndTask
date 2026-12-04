@@ -390,6 +390,26 @@ pub fn compute_tray_docked_rect(
     }
 }
 
+pub fn compute_freeze_card_rect(work_area: Rect, dpi: u32) -> Rect {
+    let width = scale_px(368, dpi).min(work_area.width().max(1));
+    let height = scale_px(132, dpi).min(work_area.height().max(1));
+    let margin = scale_px(16, dpi);
+    let left = (work_area.right - margin - width).clamp(
+        work_area.left,
+        (work_area.right - width).max(work_area.left),
+    );
+    let top = (work_area.bottom - margin - height).clamp(
+        work_area.top,
+        (work_area.bottom - height).max(work_area.top),
+    );
+    Rect {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -628,5 +648,36 @@ mod tests {
         };
         let flipped = compute_close_button_docked_rect(bottom_close, None, mon, 96, 170);
         assert_eq!(flipped.bottom, 1500 - 6);
+    }
+
+    #[test]
+    fn computes_freeze_card_rect_across_dpi_and_negative_monitors() {
+        let primary = Rect {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1392,
+        };
+        let card_96 = compute_freeze_card_rect(primary, 96);
+        assert_eq!(card_96.width(), 368);
+        assert_eq!(card_96.height(), 132);
+        assert_eq!(card_96.right, 2560 - 16);
+        assert_eq!(card_96.bottom, 1392 - 16);
+
+        let card_144 = compute_freeze_card_rect(primary, 144);
+        assert_eq!(card_144.width(), 552);
+        assert_eq!(card_144.height(), 198);
+        assert_eq!(card_144.right, 2560 - 24);
+        assert_eq!(card_144.bottom, 1392 - 24);
+
+        let neg = Rect {
+            left: -2560,
+            top: 0,
+            right: 0,
+            bottom: 1392,
+        };
+        let card_neg = compute_freeze_card_rect(neg, 96);
+        assert_eq!(card_neg.right, -16);
+        assert_eq!(card_neg.left, -16 - 368);
     }
 }

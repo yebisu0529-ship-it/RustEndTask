@@ -10,10 +10,21 @@ Right-click any running app icon on the Windows 10 or Windows 11 taskbar, inside
 
 - **One-command PowerShell install:** downloads from GitHub Releases and verifies `SHA256SUMS.txt` before installing.
 - **Works on Windows 10 and Windows 11:** runs without DLL injection or restarting `explorer.exe`.
-- **Native menus stay intact:** `ret-host.exe` docks a Fluent-styled, dark/light-theme-aware **End task** bar beside or above the native Jump List, Hidden Icons tray menu, or a window's Close (`×`) button (including hung/unresponsive windows).
+- **Native menus stay intact:** `ret-host.exe` docks a Fluent-styled, dark/light-theme-aware **End task** bar beside or above the native Jump List, Hidden Icons tray menu, or a window's Close (`×`) button (including hung/unresponsive and DWM `Ghost` windows).
+- **Proactive Freeze Guard:** detects unresponsive apps continuously (`Prompt` confirmation card at bottom-right without stealing focus, or optional hands-free `AutoKill` countdown with live Cancel bar, auto-dismissing immediately if the app recovers).
 - **Automatic Windows UI language detection (30 locales):** displays **タスクを終了** on Japanese Windows, **End task** on English Windows, **结束任务** / **結束工作** on Chinese, **작업 끝내기** on Korean, and other Task Manager localizations automatically.
-- **System tray controls:** right-click or left-click the tray icon to pause/resume monitoring, toggle Windows startup autorun, or exit `ret-host.exe`.
+- **System tray controls:** right-click or left-click the tray icon to switch Freeze Guard mode (`Prompt` / `AutoKill` / `Off`), pause/resume monitoring, toggle Windows startup autorun, or exit `ret-host.exe`.
 - **Safe process-tree termination:** terminates target apps children-first (`TerminateProcess`), shields critical Windows processes (`explorer.exe`, `dwm.exe`, `csrss.exe`, `winlogon.exe`, etc.), and triggers UAC (`runas`) when terminating a process fails with `ERROR_ACCESS_DENIED` (for example, an elevated app).
+
+## vs Windows 11 Built-in End Task
+
+| Capability | Windows 11 Built-in | RustEndTask (`v0.2.0`) |
+|---|---|---|
+| Taskbar icon right-click **End task** | Yes | Yes (30 UI locales, full process tree) |
+| Hidden Icons overflow (`^`) tray icons | No | Yes |
+| Open window top-right Close (`×`) right-click | No | Yes (including frozen / DWM `Ghost` windows) |
+| Proactive frozen-app confirmation card / Auto-Kill | No | Yes (`Prompt` card, `AutoKill` countdown + Cancel, auto-dismiss on recovery) |
+| Windows 10 support | No | Yes |
 
 ## Demo
 
@@ -46,7 +57,7 @@ This downloads the latest release ZIP from GitHub Releases, verifies its SHA-256
 - `-NoStartup`: skip registering Windows startup autorun
 - `-NoPath`: skip adding `%LOCALAPPDATA%\RustEndTask\bin` to user `PATH`
 - `-NoStart`: install files without starting `ret-host.exe`
-- `-Version v0.1.6`: install a specific release tag
+- `-Version v0.2.0`: install a specific release tag
 - `-InstallDir <Path>`: override install location (default `%LOCALAPPDATA%\RustEndTask`)
 - `-Uninstall`: uninstall from `-InstallDir` (or default `%LOCALAPPDATA%\RustEndTask`)
 
@@ -95,6 +106,7 @@ ret i18n [--lang <TAG>] [--json]
 ret doctor [--json]
 ret logs [--lines N]
 ret probe-taskbar [--json]
+ret freeze-guard [--mode prompt|auto-kill|off] [--threshold N] [--countdown N] [--snooze N] [--ignore-exe NAME] [--unignore-exe NAME] [--json]
 ```
 
 ## How It Works
@@ -107,10 +119,10 @@ ret probe-taskbar [--json]
 
 ## Footprint
 
-Approximate `v0.1.6` release binary sizes (`lto = "fat"`, `codegen-units = 1`, `opt-level = 3`, `strip = true`):
+Approximate `v0.2.0` release binary sizes (`lto = "fat"`, `codegen-units = 1`, `opt-level = 3`, `strip = true`):
 
-- `ret-host.exe` (resident tray & hook daemon): `~510 KiB`
-- `ret.exe` (CLI & installer): `~1.18 MiB`
+- `ret-host.exe` (resident tray, hook & Freeze Guard daemon): `~550 KiB`
+- `ret.exe` (CLI & installer): `~1.25 MiB`
 
 ## License
 

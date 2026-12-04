@@ -8,10 +8,13 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ret_core::freeze_guard::{
+    FreezeDecision, FreezeGuardConfig, FreezeGuardMode, FreezeTracker,
+};
 use ret_core::i18n::{format_end_task, Language};
 use ret_core::overlay_state::{
-    compute_close_button_docked_rect, compute_docked_rect, compute_tray_docked_rect, OverlayState,
-    Rect,
+    compute_close_button_docked_rect, compute_docked_rect, compute_freeze_card_rect,
+    compute_tray_docked_rect, OverlayState, Rect,
 };
 use serde::Serialize;
 use windows::core::PCWSTR;
@@ -29,8 +32,8 @@ use windows::Win32::System::Console::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, OpenEventW, OpenMutexW, ResetEvent, SetEvent, WaitForSingleObject,
-    CREATE_NO_WINDOW, DETACHED_PROCESS, SYNCHRONIZATION_SYNCHRONIZE,
+    CreateEventW, CreateMutexW, GetCurrentProcessId, OpenEventW, OpenMutexW, ResetEvent, SetEvent,
+    WaitForSingleObject, CREATE_NO_WINDOW, DETACHED_PROCESS, SYNCHRONIZATION_SYNCHRONIZE,
 };
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -44,18 +47,20 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetWindowLongPtrW, IsIconic,
-    IsWindow, IsWindowVisible, KillTimer, LoadIconW, MsgWaitForMultipleObjects, PeekMessageW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, GWLP_USERDATA, HICON, ICONINFO,
-    IDI_APPLICATION, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
-    PM_REMOVE, QS_ALLINPUT, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE,
-    WM_APP, WM_COMMAND, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONUP, WM_QUERYENDSESSION, WM_QUIT,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetWindowLongPtrW,
+    IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadIconW,
+    MsgWaitForMultipleObjects, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage,
+    GWLP_USERDATA, HICON, ICONINFO, IDI_APPLICATION, MF_CHECKED, MF_GRAYED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE, QS_ALLINPUT, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_DESTROY, WM_ENDSESSION,
+    WM_LBUTTONUP, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
+use crate::config::{config_mtime, load_config, save_config};
 use crate::diag::log_line;
 use crate::error::{CliError, CliResult, Context};
+use crate::freeze_ui::{FreezeCardAction, FreezeCardWindow};
 use crate::hook::{
     unpack_coord, HookGuard, HOOK_PAUSED, OVERLAY_VISIBLE, WM_RET_ANY_BUTTON_DOWN,
     WM_RET_LBUTTON_UP, WM_RET_RIGHT_CLICK_DOWN, WM_RET_RIGHT_CLICK_UP,
@@ -66,9 +71,9 @@ use crate::killer::kill_pids;
 use crate::overlay_ui::OverlayWindow;
 use crate::reg::wide_null;
 use crate::win_probe::{
-    find_click_surface, find_jump_list_popup, is_window_cloaked, monitor_info_for_point,
-    snapshot_visible_top_level_hwnds, spawn_uia_worker, ClickSurface, ProbeKind, ProbeRequest,
-    ProbeResult,
+    find_click_surface, find_jump_list_popup, is_window_cloaked, is_window_still_frozen,
+    monitor_info_for_point, scan_frozen_windows, snapshot_visible_top_level_hwnds,
+    spawn_uia_worker, ClickSurface, ProbeKind, ProbeRequest, ProbeResult,
 };
 
 pub const HOST_MUTEX_NAME: &str = r"Local\RustEndTaskHost_v1";
@@ -101,12 +106,17 @@ fn scoped_kernel_name(base: &str) -> String {
 const HOST_WND_CLASS: &str = "RustEndTaskHostWindow_v1";
 const WM_RET_PROBE_DONE: u32 = WM_APP + 12;
 const WM_RET_OVERLAY_CLICK: u32 = WM_APP + 13;
+const WM_RET_FREEZE_EVENT: u32 = WM_APP + 16;
+const WM_RET_FREEZE_ACTION: u32 = WM_APP + 17;
 const WM_RET_TRAY: u32 = WM_APP + 20;
 const TIMER_WATCH_POPUP: usize = 1;
 
 const IDM_TOGGLE_PAUSE: usize = 1001;
 const IDM_TOGGLE_STARTUP: usize = 1002;
 const IDM_EXIT: usize = 1003;
+const IDM_FREEZE_PROMPT: usize = 1010;
+const IDM_FREEZE_AUTOKILL: usize = 1011;
+const IDM_FREEZE_OFF: usize = 1012;
 
 static CTRL_STOP_FLAG: AtomicBool = AtomicBool::new(false);
 static CTRL_STOP_EVENT_RAW: AtomicIsize = AtomicIsize::new(0);
@@ -125,6 +135,7 @@ pub struct HostStatusReport {
     pub ready: bool,
     pub language_tag: String,
     pub end_task_label: String,
+    pub freeze_guard: FreezeGuardConfig,
 }
 
 fn close(h: HANDLE) {
@@ -173,6 +184,7 @@ pub fn status_report() -> HostStatusReport {
         ready,
         language_tag: lang.tag().to_string(),
         end_task_label: lang.strings().end_task.to_string(),
+        freeze_guard: load_config(),
     }
 }
 
@@ -274,7 +286,12 @@ struct PreCaptureMeta {
 
 struct HostContext {
     lang: Language,
+    started: Instant,
     overlay: OverlayWindow,
+    freeze_card: FreezeCardWindow,
+    freeze_cfg: Arc<Mutex<FreezeGuardConfig>>,
+    freeze_tracker: Arc<Mutex<FreezeTracker>>,
+    freeze_events: Arc<Mutex<VecDeque<FreezeDecision>>>,
     state: OverlayState,
     shown_meta: Option<ShownMeta>,
     overlay_press_at: Option<Instant>,
@@ -434,11 +451,12 @@ fn create_tray_icon() -> Option<(HICON, bool)> {
     }
 }
 
-fn show_tray_menu(hwnd: HWND, lang: Language) {
+fn show_tray_menu(hwnd: HWND, lang: Language, freeze_cfg: &FreezeGuardConfig) {
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
         return;
     };
     let strings = lang.strings();
+    let fstrings = lang.freeze_strings();
     let paused = HOOK_PAUSED.load(Ordering::Relaxed);
     let status_text = if paused {
         format!("RustEndTask: {}", strings.status_paused)
@@ -454,6 +472,18 @@ fn show_tray_menu(hwnd: HWND, lang: Language) {
 
     let status_w = wide_null(&status_text);
     let pause_w = wide_null(pause_text);
+    let freeze_hdr_w = wide_null(fstrings.tray_freeze_guard);
+    let f_prompt_w = wide_null(&format!(
+        "{} ({}s)",
+        fstrings.tray_freeze_prompt, freeze_cfg.threshold_secs
+    ));
+    let f_autokill_w = wide_null(&format!(
+        "{} ({}s -> {}s)",
+        fstrings.tray_freeze_autokill,
+        freeze_cfg.threshold_secs,
+        freeze_cfg.auto_kill_countdown_secs
+    ));
+    let f_off_w = wide_null(fstrings.tray_freeze_off);
     let startup_w = wide_null(strings.tray_autostart);
     let exit_w = wide_null(strings.tray_exit);
 
@@ -471,6 +501,47 @@ fn show_tray_menu(hwnd: HWND, lang: Language) {
             IDM_TOGGLE_PAUSE,
             PCWSTR(pause_w.as_ptr()),
         );
+        if let Ok(sub) = CreatePopupMenu() {
+            let prompt_flag = if freeze_cfg.mode == FreezeGuardMode::Prompt {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+            let autokill_flag = if freeze_cfg.mode == FreezeGuardMode::AutoKill {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+            let off_flag = if freeze_cfg.mode == FreezeGuardMode::Off {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+            let _ = AppendMenuW(
+                sub,
+                MF_STRING | prompt_flag,
+                IDM_FREEZE_PROMPT,
+                PCWSTR(f_prompt_w.as_ptr()),
+            );
+            let _ = AppendMenuW(
+                sub,
+                MF_STRING | autokill_flag,
+                IDM_FREEZE_AUTOKILL,
+                PCWSTR(f_autokill_w.as_ptr()),
+            );
+            let _ = AppendMenuW(
+                sub,
+                MF_STRING | off_flag,
+                IDM_FREEZE_OFF,
+                PCWSTR(f_off_w.as_ptr()),
+            );
+            let _ = AppendMenuW(
+                menu,
+                MF_POPUP,
+                sub.0 as usize,
+                PCWSTR(freeze_hdr_w.as_ptr()),
+            );
+        }
         let _ = AppendMenuW(
             menu,
             MF_STRING | if startup_checked { MF_CHECKED } else { MF_UNCHECKED },
@@ -762,6 +833,110 @@ unsafe extern "system" fn host_wnd_proc(
             ctx.trigger_overlay_click(hwnd);
             LRESULT(0)
         }
+        WM_RET_FREEZE_EVENT => {
+            let mut batch = Vec::new();
+            if let Ok(mut q) = ctx.freeze_events.lock() {
+                while let Some(ev) = q.pop_front() {
+                    batch.push(ev);
+                }
+            }
+            for ev in batch {
+                match ev {
+                    FreezeDecision::None => {}
+                    FreezeDecision::ShowOrUpdate(alert) => {
+                        let mode = ctx
+                            .freeze_cfg
+                            .lock()
+                            .map(|c| c.mode)
+                            .unwrap_or(FreezeGuardMode::Prompt);
+                        if !ctx.freeze_card.is_visible() {
+                            log_line(&format!(
+                                "freeze_guard show pid={} exe={} mode={:?} frozen={}s cd={:?}",
+                                alert.pid,
+                                alert.exe_name,
+                                mode,
+                                alert.frozen_secs,
+                                alert.countdown_remaining
+                            ));
+                        }
+                        ctx.lang = detect_windows_ui_language();
+                        ctx.freeze_card.set_language(ctx.lang);
+                        let (_, work, dpi) = monitor_info_for_point(0, 0);
+                        let card_rect = compute_freeze_card_rect(work, dpi);
+                        ctx.freeze_card.show_alert(card_rect, &alert, dpi);
+                    }
+                    FreezeDecision::AutoKillNow(alert) => {
+                        ctx.freeze_card.hide();
+                        if is_window_still_frozen(alert.hwnd, alert.pid) {
+                            log_line(&format!(
+                                "freeze_guard auto_kill pid={} exe={} frozen={}s",
+                                alert.pid, alert.exe_name, alert.frozen_secs
+                            ));
+                            if let Ok(mut t) = ctx.freeze_tracker.lock() {
+                                t.on_killed(alert.pid);
+                            }
+                            let pids = vec![alert.pid];
+                            thread::spawn(move || {
+                                let _ = kill_pids(&pids, true, true);
+                            });
+                        } else {
+                            log_line(&format!(
+                                "freeze_guard dismiss reason=recovered_before_kill pid={}",
+                                alert.pid
+                            ));
+                        }
+                    }
+                    FreezeDecision::Dismiss(reason) => {
+                        if ctx.freeze_card.is_visible() {
+                            log_line(&format!("freeze_guard dismiss reason={reason}"));
+                        }
+                        ctx.freeze_card.hide();
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_RET_FREEZE_ACTION => {
+            let Some(action) = FreezeCardAction::from_wparam(wparam.0) else {
+                return LRESULT(0);
+            };
+            let pid = lparam.0 as u32;
+            ctx.freeze_card.hide();
+            match action {
+                FreezeCardAction::EndTask => {
+                    if pid > 4 {
+                        log_line(&format!("freeze_guard user_kill pid={pid}"));
+                        if let Ok(mut t) = ctx.freeze_tracker.lock() {
+                            t.on_killed(pid);
+                        }
+                        thread::spawn(move || {
+                            let _ = kill_pids(&[pid], true, true);
+                        });
+                    }
+                }
+                FreezeCardAction::WaitOrCancel | FreezeCardAction::Close => {
+                    let snooze = ctx
+                        .freeze_cfg
+                        .lock()
+                        .map(|c| c.snooze_secs)
+                        .unwrap_or(60);
+                    let now_secs = ctx.started.elapsed().as_secs();
+                    log_line(&format!(
+                        "freeze_guard user_wait pid={pid} snooze={snooze}s"
+                    ));
+                    if let Ok(mut t) = ctx.freeze_tracker.lock() {
+                        t.on_wait(pid, now_secs, snooze);
+                    }
+                }
+                FreezeCardAction::Ignore => {
+                    log_line(&format!("freeze_guard user_ignore pid={pid}"));
+                    if let Ok(mut t) = ctx.freeze_tracker.lock() {
+                        t.on_ignore_session(pid);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_TIMER => {
             if wparam.0 == TIMER_WATCH_POPUP {
                 let esc_down = (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0;
@@ -797,8 +972,11 @@ unsafe extern "system" fn host_wnd_proc(
                                 m.surface == ClickSurface::WindowCloseButton && !m.popup_is_menu
                             });
                             if !IsWindow(jh).as_bool()
-                                || !IsWindowVisible(jh).as_bool()
-                                || is_window_cloaked(jh)
+                                || (!watching_target_window
+                                    && (!IsWindowVisible(jh).as_bool() || is_window_cloaked(jh)))
+                                || (watching_target_window
+                                    && !IsHungAppWindow(jh).as_bool()
+                                    && (!IsWindowVisible(jh).as_bool() || is_window_cloaked(jh)))
                             {
                                 hide_reason = Some("jl_closed");
                             } else if watching_target_window && IsIconic(jh).as_bool() {
@@ -851,7 +1029,13 @@ unsafe extern "system" fn host_wnd_proc(
             if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
                 ctx.lang = detect_windows_ui_language();
                 ctx.overlay.set_language(ctx.lang);
-                show_tray_menu(hwnd, ctx.lang);
+                ctx.freeze_card.set_language(ctx.lang);
+                let cfg_snap = ctx
+                    .freeze_cfg
+                    .lock()
+                    .map(|c| c.clone())
+                    .unwrap_or_else(|_| load_config());
+                show_tray_menu(hwnd, ctx.lang, &cfg_snap);
             }
             LRESULT(0)
         }
@@ -863,7 +1047,23 @@ unsafe extern "system" fn host_wnd_proc(
                     HOOK_PAUSED.store(!prev, Ordering::Release);
                     if !prev {
                         ctx.dismiss_overlay(hwnd, "paused");
+                        ctx.freeze_card.hide();
                     }
+                }
+                IDM_FREEZE_PROMPT | IDM_FREEZE_AUTOKILL | IDM_FREEZE_OFF => {
+                    let next_mode = match id {
+                        IDM_FREEZE_PROMPT => FreezeGuardMode::Prompt,
+                        IDM_FREEZE_AUTOKILL => FreezeGuardMode::AutoKill,
+                        _ => FreezeGuardMode::Off,
+                    };
+                    if let Ok(mut cfg) = ctx.freeze_cfg.lock() {
+                        cfg.mode = next_mode;
+                        let _ = save_config(&cfg);
+                    }
+                    if next_mode == FreezeGuardMode::Off {
+                        ctx.freeze_card.hide();
+                    }
+                    log_line(&format!("freeze_guard mode={next_mode:?} via=tray"));
                 }
                 IDM_TOGGLE_STARTUP => {
                     let cur = is_startup_enabled().unwrap_or(false);
@@ -939,6 +1139,11 @@ pub fn run() -> CliResult<ExitCode> {
     }?;
 
     let overlay = OverlayWindow::create(host_hwnd, WM_RET_OVERLAY_CLICK, lang)?;
+    let freeze_card = FreezeCardWindow::create(host_hwnd, WM_RET_FREEZE_ACTION, lang)?;
+    let started = Instant::now();
+    let freeze_cfg = Arc::new(Mutex::new(load_config()));
+    let freeze_tracker = Arc::new(Mutex::new(FreezeTracker::new()));
+    let freeze_events = Arc::new(Mutex::new(VecDeque::new()));
     let latest_req_id = Arc::new(AtomicU64::new(0));
     let probe_results = Arc::new(Mutex::new(VecDeque::new()));
 
@@ -961,9 +1166,85 @@ pub fn run() -> CliResult<ExitCode> {
         }),
     );
 
+    let watchdog_stop = Arc::new(AtomicBool::new(false));
+    let stop_w = Arc::clone(&watchdog_stop);
+    let cfg_w = Arc::clone(&freeze_cfg);
+    let tracker_w = Arc::clone(&freeze_tracker);
+    let events_w = Arc::clone(&freeze_events);
+    let ignore_hwnds = [overlay.hwnd().0 as isize, freeze_card.hwnd().0 as isize];
+    let self_pid = unsafe { GetCurrentProcessId() };
+    let freeze_watchdog = thread::Builder::new()
+        .name("ret-freeze-watchdog".into())
+        .spawn(move || {
+            let mut last_mtime = config_mtime();
+            'watchdog: loop {
+                let tick_start = Instant::now();
+                let cur_mtime = config_mtime();
+                if cur_mtime != last_mtime {
+                    last_mtime = cur_mtime;
+                    let fresh = load_config();
+                    if let Ok(mut guard) = cfg_w.lock() {
+                        *guard = fresh;
+                    }
+                }
+
+                let paused = HOOK_PAUSED.load(Ordering::Relaxed);
+                let cfg = if paused {
+                    FreezeGuardConfig {
+                        mode: FreezeGuardMode::Off,
+                        ..Default::default()
+                    }
+                } else {
+                    cfg_w.lock().map(|c| c.clone()).unwrap_or_default()
+                };
+
+                let observations = if cfg.mode == FreezeGuardMode::Off {
+                    Vec::new()
+                } else {
+                    scan_frozen_windows(self_pid, &ignore_hwnds)
+                };
+
+                let now_secs = started.elapsed().as_secs();
+                let decision = tracker_w
+                    .lock()
+                    .map(|mut t| t.tick(now_secs, &observations, &cfg))
+                    .unwrap_or(FreezeDecision::None);
+
+                if !matches!(decision, FreezeDecision::None) {
+                    if let Ok(mut q) = events_w.lock() {
+                        q.push_back(decision);
+                    }
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(hwnd_raw as *mut std::ffi::c_void),
+                            WM_RET_FREEZE_EVENT,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+
+                while tick_start.elapsed() < Duration::from_secs(1) {
+                    if stop_w.load(Ordering::Acquire) {
+                        break 'watchdog;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                if stop_w.load(Ordering::Acquire) {
+                    break 'watchdog;
+                }
+            }
+        })
+        .ok();
+
     let ctx_ptr = Box::into_raw(Box::new(HostContext {
         lang,
+        started,
         overlay,
+        freeze_card,
+        freeze_cfg,
+        freeze_tracker,
+        freeze_events,
         state: OverlayState::Hidden,
         shown_meta: None,
         overlay_press_at: None,
@@ -985,7 +1266,7 @@ pub fn run() -> CliResult<ExitCode> {
     signals.mark_ready()?;
     log_line(&format!(
         "host started pid={} lang={}",
-        unsafe { windows::Win32::System::Threading::GetCurrentProcessId() },
+        self_pid,
         lang.tag()
     ));
 
@@ -1008,6 +1289,11 @@ pub fn run() -> CliResult<ExitCode> {
         if wait == WAIT_OBJECT_0 {
             break 'main_loop;
         }
+    }
+
+    watchdog_stop.store(true, Ordering::Release);
+    if let Some(handle) = freeze_watchdog {
+        let _ = handle.join();
     }
 
     unsafe {

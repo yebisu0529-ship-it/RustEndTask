@@ -10,10 +10,21 @@ Windows 10 / 11 のタスクバー上のアプリアイコン、「**隠れた�
 
 - **PowerShell コマンド一発で導入完了:** GitHub Releases から取得し、`SHA256SUMS.txt` で SHA-256 を自動検証して即稼働します。
 - **Windows 10 / 11 両対応・DLL インジェクション不要:** `explorer.exe` を書き換えたり再起動したりせず安全に動作します。
-- **標準右クリックメニューをそのまま保持:** Windows 標準の Jump List・隠れたインジケーター内メニュー・ウィンドウ右上の `×` ボタン（フリーズ中の応答なしウィンドウにも対応）の近くに、OS のダーク / ライトテーマに追従する Fluent 風「タスクを終了」バーを即座に表示します。
+- **標準右クリックメニューをそのまま保持:** Windows 標準の Jump List・隠れたインジケーター内メニュー・ウィンドウ右上の `×` ボタン（応答なし / DWM `Ghost` ウィンドウにも対応）の近くに、OS のダーク / ライトテーマに追従する Fluent 風「タスクを終了」バーを即座に表示します。
+- **フリーズ監視（Freeze Guard）:** 応答が止まったアプリをバックグラウンドで自動検出し、作業のフォーカスを奪わずに画面右下へ確認カード（**強制終了 / 待機 / 無視**）を表示します。全自動の **自動終了カウントダウン＋キャンセル** や、アプリ復旧時のカード自動消去にも対応しています。
 - **Windows の表示言語へ自動追従（全 30 ロケール対応）:** `ja-JP` なら「タスクを終了」、`en-US` なら「End task」、簡体字中国語「结束任务」、繁体字中国語「結束工作」、韓国語「작업 끝내기」など全 30 ロケールへ自動対応します。
-- **タスクトレイメニュー操作:** トレイアイコンから監視の一時停止 / 再開や Windows 起動時の自動実行オン / オフを切り替えたり、常駐を終了したりできます。
+- **タスクトレイメニュー操作:** トレイアイコンからフリーズ監視モード（確認ウィンドウ / 自動終了 / オフ）・一時停止 / 再開・Windows 起動時の自動実行を切り替えたり、常駐を終了したりできます。
 - **安全なプロセスツリー強制終了:** 子プロセスから順に `TerminateProcess` で終了し、`explorer.exe` / `dwm.exe` 等のシステム重要プロセスは確実に保護します。プロセスの終了が `ERROR_ACCESS_DENIED` で拒否された場合（管理者権限アプリなど）にのみ UAC (`runas`) を起動します。
+
+## Windows 11 標準「タスクの終了」との比較
+
+| 機能 | Windows 11 標準 | RustEndTask (`v0.2.0`) |
+|---|---|---|
+| タスクバー右クリックでタスク終了 | 対応 | 対応（30言語・プロセスツリーごと終了） |
+| 「隠れたインジケーター」内の常駐アプリ終了 | 非対応 | 対応 |
+| 開いているウィンドウ右上の閉じる（`×`）右クリック終了 | 非対応 | 対応（フリーズ / DWM `Ghost` 状態でも可） |
+| フリーズアプリの自動検出・確認カード・自動終了 | 非対応 | 対応（確認カード / 自動カウントダウン＋キャンセル / 復帰時自動消去） |
+| Windows 10 対応 | 非対応 | 対応 |
 
 ## デモ
 
@@ -46,7 +57,7 @@ irm https://raw.githubusercontent.com/yebisu0529-ship-it/RustEndTask/main/instal
 - `-NoStartup`: Windows 起動時の自動実行登録をスキップ
 - `-NoPath`: ユーザー `PATH` への追加をスキップ
 - `-NoStart`: ファイル配置のみ行い常駐プロセスを起動しない
-- `-Version v0.1.6`: 指定バージョンのリリースを導入
+- `-Version v0.2.0`: 指定バージョンのリリースを導入
 - `-InstallDir <Path>`: インストール先ディレクトリを変更（既定: `%LOCALAPPDATA%\RustEndTask`）
 - `-Uninstall`: `-InstallDir`（または既定先）からアンインストール
 
@@ -95,6 +106,7 @@ ret i18n [--lang <TAG>] [--json]
 ret doctor [--json]
 ret logs [--lines N]
 ret probe-taskbar [--json]
+ret freeze-guard [--mode prompt|auto-kill|off] [--threshold N] [--countdown N] [--snooze N] [--ignore-exe NAME] [--unignore-exe NAME] [--json]
 ```
 
 ## 仕組み
@@ -107,10 +119,10 @@ ret probe-taskbar [--json]
 
 ## バイナリサイズ
 
-`v0.1.6` リリースバイナリの目安サイズ（`lto = "fat"`, `codegen-units = 1`, `opt-level = 3`, `strip = true`）:
+`v0.2.0` リリースバイナリの目安サイズ（`lto = "fat"`, `codegen-units = 1`, `opt-level = 3`, `strip = true`）:
 
-- `ret-host.exe` (常駐トレイ / フック本体): `約 510 KiB`
-- `ret.exe` (CLI / インストーラー): `約 1.18 MiB`
+- `ret-host.exe` (常駐トレイ / フック / フリーズ監視本体): `約 550 KiB`
+- `ret.exe` (CLI / インストーラー): `約 1.25 MiB`
 
 ## ライセンス
 

@@ -537,6 +537,115 @@ const LOCALES: &[LocaleEntry] = &[
     },
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct FreezeStrings {
+    pub title: &'static str,
+    pub end_now: &'static str,
+    pub wait: &'static str,
+    pub cancel: &'static str,
+    pub ignore: &'static str,
+    pub tray_freeze_guard: &'static str,
+    pub tray_freeze_prompt: &'static str,
+    pub tray_freeze_autokill: &'static str,
+    pub tray_freeze_off: &'static str,
+}
+
+const FREEZE_EN: FreezeStrings = FreezeStrings {
+    title: "App is not responding",
+    end_now: "End task",
+    wait: "Wait",
+    cancel: "Cancel",
+    ignore: "Ignore",
+    tray_freeze_guard: "Freeze Guard",
+    tray_freeze_prompt: "Confirm card (Recommended)",
+    tray_freeze_autokill: "Auto-kill on freeze",
+    tray_freeze_off: "Off",
+};
+
+const FREEZE_JA: FreezeStrings = FreezeStrings {
+    title: "アプリが応答していません",
+    end_now: "強制終了",
+    wait: "待機",
+    cancel: "キャンセル",
+    ignore: "無視",
+    tray_freeze_guard: "フリーズ監視",
+    tray_freeze_prompt: "確認ウィンドウを表示",
+    tray_freeze_autokill: "フリーズ時に自動終了",
+    tray_freeze_off: "オフ",
+};
+
+const FREEZE_ZH_HANS: FreezeStrings = FreezeStrings {
+    title: "应用无响应",
+    end_now: "立即结束",
+    wait: "等待",
+    cancel: "取消",
+    ignore: "忽略",
+    tray_freeze_guard: "卡死防护",
+    tray_freeze_prompt: "显示确认窗口",
+    tray_freeze_autokill: "卡死后自动结束",
+    tray_freeze_off: "关闭",
+};
+
+const FREEZE_ZH_HANT: FreezeStrings = FreezeStrings {
+    title: "應用程式無回應",
+    end_now: "立即結束",
+    wait: "等待",
+    cancel: "取消",
+    ignore: "略過",
+    tray_freeze_guard: "凍結防護",
+    tray_freeze_prompt: "顯示確認視窗",
+    tray_freeze_autokill: "凍結時自動結束",
+    tray_freeze_off: "關閉",
+};
+
+const FREEZE_KO: FreezeStrings = FreezeStrings {
+    title: "앱이 응답하지 않습니다",
+    end_now: "작업 끝내기",
+    wait: "대기",
+    cancel: "취소",
+    ignore: "무시",
+    tray_freeze_guard: "프리징 감지",
+    tray_freeze_prompt: "확인 창 표시",
+    tray_freeze_autokill: "프리징 시 자동 종료",
+    tray_freeze_off: "끔",
+};
+
+const FREEZE_DE: FreezeStrings = FreezeStrings {
+    title: "App reagiert nicht",
+    end_now: "Beenden",
+    wait: "Warten",
+    cancel: "Abbrechen",
+    ignore: "Ignorieren",
+    tray_freeze_guard: "Freeze-Schutz",
+    tray_freeze_prompt: "Bestätigungskarte",
+    tray_freeze_autokill: "Automatisch beenden",
+    tray_freeze_off: "Aus",
+};
+
+const FREEZE_FR: FreezeStrings = FreezeStrings {
+    title: "L'application ne répond pas",
+    end_now: "Fin de tâche",
+    wait: "Attendre",
+    cancel: "Annuler",
+    ignore: "Ignorer",
+    tray_freeze_guard: "Garde anti-gel",
+    tray_freeze_prompt: "Carte de confirmation",
+    tray_freeze_autokill: "Arrêt automatique",
+    tray_freeze_off: "Désactivé",
+};
+
+const FREEZE_ES: FreezeStrings = FreezeStrings {
+    title: "La aplicación no responde",
+    end_now: "Finalizar",
+    wait: "Esperar",
+    cancel: "Cancelar",
+    ignore: "Ignorar",
+    tray_freeze_guard: "Guardia de bloqueo",
+    tray_freeze_prompt: "Tarjeta de confirmación",
+    tray_freeze_autokill: "Finalización automática",
+    tray_freeze_off: "Desactivado",
+};
+
 impl Language {
     pub fn tag(self) -> &'static str {
         self.entry().tag
@@ -544,6 +653,19 @@ impl Language {
 
     pub fn strings(self) -> &'static Strings {
         &self.entry().strings
+    }
+
+    pub fn freeze_strings(self) -> &'static FreezeStrings {
+        match self {
+            Self::Ja => &FREEZE_JA,
+            Self::ZhHans => &FREEZE_ZH_HANS,
+            Self::ZhHant => &FREEZE_ZH_HANT,
+            Self::Ko => &FREEZE_KO,
+            Self::De => &FREEZE_DE,
+            Self::Fr => &FREEZE_FR,
+            Self::Es => &FREEZE_ES,
+            _ => &FREEZE_EN,
+        }
     }
 
     fn entry(self) -> &'static LocaleEntry {
@@ -629,6 +751,50 @@ pub fn format_end_task(strings: &Strings, root_count: usize) -> String {
     }
 }
 
+pub fn format_freeze_subtitle(
+    lang: Language,
+    exe_name: &str,
+    frozen_secs: u64,
+    countdown_remaining: Option<u64>,
+) -> String {
+    match (lang, countdown_remaining) {
+        (Language::Ja, Some(rem)) => {
+            format!("{exe_name} が {frozen_secs}秒間応答していません · {rem}秒後に自動終了")
+        }
+        (Language::Ja, None) => {
+            format!("{exe_name} が {frozen_secs}秒間応答していません")
+        }
+        (Language::ZhHans, Some(rem)) => {
+            format!("{exe_name} 已无响应 {frozen_secs} 秒 · {rem} 秒后自动结束")
+        }
+        (Language::ZhHans, None) => format!("{exe_name} 已无响应 {frozen_secs} 秒"),
+        (Language::ZhHant, Some(rem)) => {
+            format!("{exe_name} 已無回應 {frozen_secs} 秒 · {rem} 秒後自動結束")
+        }
+        (Language::ZhHant, None) => format!("{exe_name} 已無回應 {frozen_secs} 秒"),
+        (Language::Ko, Some(rem)) => {
+            format!("{exe_name} {frozen_secs}초째 응답 없음 · {rem}초 후 자동 종료")
+        }
+        (Language::Ko, None) => format!("{exe_name} {frozen_secs}초째 응답 없음"),
+        (Language::De, Some(rem)) => {
+            format!("{exe_name} reagiert seit {frozen_secs}s nicht · Auto-Ende in {rem}s")
+        }
+        (Language::De, None) => format!("{exe_name} reagiert seit {frozen_secs}s nicht"),
+        (Language::Fr, Some(rem)) => {
+            format!("{exe_name} bloqué depuis {frozen_secs}s · Arrêt dans {rem}s")
+        }
+        (Language::Fr, None) => format!("{exe_name} ne répond pas depuis {frozen_secs}s"),
+        (Language::Es, Some(rem)) => {
+            format!("{exe_name} sin responder {frozen_secs}s · Cierre en {rem}s")
+        }
+        (Language::Es, None) => format!("{exe_name} no responde desde hace {frozen_secs}s"),
+        (_, Some(rem)) => {
+            format!("{exe_name} unresponsive for {frozen_secs}s · Auto-ending in {rem}s")
+        }
+        (_, None) => format!("{exe_name} has not responded for {frozen_secs}s"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -681,6 +847,28 @@ mod tests {
             assert!(!entry.strings.end_task.is_empty());
             assert!(!entry.strings.tray_exit.is_empty());
             assert_eq!(Language::from_tag(entry.tag), Some(entry.lang));
+            let f = entry.lang.freeze_strings();
+            assert!(!f.title.is_empty());
+            assert!(!f.end_now.is_empty());
+            assert!(!f.wait.is_empty());
+            assert!(!f.cancel.is_empty());
+            assert!(!f.ignore.is_empty());
         }
+    }
+
+    #[test]
+    fn formats_freeze_subtitle_for_prompt_and_countdown() {
+        assert_eq!(
+            format_freeze_subtitle(Language::Ja, "notepad.exe", 12, None),
+            "notepad.exe が 12秒間応答していません"
+        );
+        assert_eq!(
+            format_freeze_subtitle(Language::Ja, "notepad.exe", 12, Some(3)),
+            "notepad.exe が 12秒間応答していません · 3秒後に自動終了"
+        );
+        assert_eq!(
+            format_freeze_subtitle(Language::En, "app.exe", 10, Some(5)),
+            "app.exe unresponsive for 10s · Auto-ending in 5s"
+        );
     }
 }

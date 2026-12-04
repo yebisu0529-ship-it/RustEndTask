@@ -1,9 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ret_core::freeze_guard::FrozenObservation;
 use ret_core::matcher::{
     exe_filename, is_protected_process, match_cloaked_taskbar_button, match_taskbar_button,
     match_tray_tooltip, pick_best_hit_rect, KillTarget, MatchTier, RunningWindow, TaskbarButton,
@@ -11,8 +12,11 @@ use ret_core::matcher::{
 };
 use ret_core::overlay_state::{compute_close_button_rect, detect_taskbar_edge, scale_px, Rect, TaskbarEdge};
 use serde::Serialize;
-use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::core::{PCSTR, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    GetLastError, SetLastError, BOOL, ERROR_ACCESS_DENIED, HWND, LPARAM, POINT, RECT,
+    WIN32_ERROR, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CAPTION_BUTTON_BOUNDS, DWMWA_CLOAKED,
     DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -29,6 +33,7 @@ use windows::Win32::System::Com::{
     CLSIDFromString, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
     CLSCTX_ALL, COINIT_MULTITHREADED,
 };
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
@@ -464,6 +469,91 @@ fn query_caption_button_bounds(hwnd: HWND) -> Option<Rect> {
     None
 }
 
+type HungWindowFromGhostWindowFn = unsafe extern "system" fn(HWND) -> HWND;
+
+fn hung_window_from_ghost(ghost_hwnd: HWND) -> Option<HWND> {
+    static FN: OnceLock<Option<HungWindowFromGhostWindowFn>> = OnceLock::new();
+    let func = FN.get_or_init(|| unsafe {
+        let mod_w = wide_null("user32.dll");
+        let hmod = GetModuleHandleW(PCWSTR(mod_w.as_ptr())).ok()?;
+        let proc = GetProcAddress(hmod, PCSTR(c"HungWindowFromGhostWindow".as_ptr().cast()))?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            HungWindowFromGhostWindowFn,
+        >(proc))
+    });
+    let f = (*func)?;
+    let real = unsafe { f(ghost_hwnd) };
+    if !real.is_invalid() && unsafe { IsWindow(real).as_bool() } {
+        Some(real)
+    } else {
+        None
+    }
+}
+
+fn is_shell_or_ret_class(cls: &str) -> bool {
+    matches!(
+        cls,
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "NotifyIconOverflowWindow"
+            | "Progman"
+            | "WorkerW"
+            | "#32768"
+            | "Tooltips_class32"
+            | "tooltips_class32"
+            | "TaskListThumbnailWnd"
+            | "SysShadow"
+            | "RustEndTaskOverlay_v1"
+            | "RustEndTaskFreezeCard_v1"
+    )
+}
+
+fn resolve_window_pid_exe(hwnd: HWND) -> Option<(u32, String)> {
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    let mut exe_path = query_process_image(pid)?;
+    if exe_filename(&exe_path).eq_ignore_ascii_case("applicationframehost.exe") {
+        if let Some(real_pid) = unwrap_uwp_child_pid(hwnd, pid) {
+            if let Some(real_exe) = query_process_image(real_pid) {
+                pid = real_pid;
+                exe_path = real_exe;
+            }
+        }
+    }
+    Some((pid, exe_path))
+}
+
+fn is_window_frozen(hwnd: HWND) -> bool {
+    if unsafe { IsHungAppWindow(hwnd).as_bool() } {
+        return true;
+    }
+    unsafe {
+        SetLastError(WIN32_ERROR(0));
+    }
+    let mut res = 0usize;
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            0,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_NORMAL,
+            200,
+            Some(&mut res),
+        )
+    };
+    if sent.0 == 0 {
+        let err = unsafe { GetLastError() };
+        // Under UIPI, probing an elevated window fails immediately with ERROR_ACCESS_DENIED.
+        return err != ERROR_ACCESS_DENIED;
+    }
+    false
+}
+
 fn hit_test_window_close_surface(
     x: i32,
     y: i32,
@@ -487,25 +577,23 @@ fn hit_test_window_close_surface(
     }
 
     let cls = window_class_name(root);
-    if matches!(
-        cls.as_str(),
-        "Shell_TrayWnd"
-            | "Shell_SecondaryTrayWnd"
-            | "TopLevelWindowForOverflowXamlIsland"
-            | "NotifyIconOverflowWindow"
-            | "Progman"
-            | "WorkerW"
-            | "#32768"
-            | "Tooltips_class32"
-            | "tooltips_class32"
-            | "TaskListThumbnailWnd"
-            | "SysShadow"
-    ) {
+    if is_shell_or_ret_class(&cls) {
         return None;
     }
 
-    let style = unsafe { GetWindowLongW(root, GWL_STYLE) } as u32;
-    let ex_style = unsafe { GetWindowLongW(root, GWL_EXSTYLE) } as u32;
+    let is_ghost = cls == "Ghost";
+    let target_hwnd = if is_ghost {
+        hung_window_from_ghost(root)?
+    } else {
+        root
+    };
+    if (target_hwnd.0 as isize) == ignore_hwnd || unsafe { IsIconic(target_hwnd).as_bool() } {
+        return None;
+    }
+
+    let style_hwnd = if is_ghost { target_hwnd } else { root };
+    let style = unsafe { GetWindowLongW(style_hwnd, GWL_STYLE) } as u32;
+    let ex_style = unsafe { GetWindowLongW(style_hwnd, GWL_EXSTYLE) } as u32;
     if (style & WS_SYSMENU.0) == 0 || (style & WS_CHILD.0) != 0 {
         return None;
     }
@@ -535,24 +623,171 @@ fn hit_test_window_close_surface(
         return None;
     }
 
-    let mut pid = 0u32;
-    unsafe {
-        GetWindowThreadProcessId(root, Some(&mut pid));
-    }
-    let mut exe_path = query_process_image(pid)?;
-    if exe_filename(&exe_path).eq_ignore_ascii_case("applicationframehost.exe") {
-        if let Some(real_pid) = unwrap_uwp_child_pid(root, pid) {
-            if let Some(real_exe) = query_process_image(real_pid) {
-                pid = real_pid;
-                exe_path = real_exe;
-            }
-        }
-    }
+    let (pid, exe_path) = resolve_window_pid_exe(target_hwnd)?;
     if is_protected_process(pid, &exe_path, self_pid) {
         return None;
     }
 
-    Some((root.0 as isize, close_rect))
+    Some((target_hwnd.0 as isize, close_rect))
+}
+
+pub fn scan_frozen_windows(self_pid: u32, ignore_hwnds: &[isize]) -> Vec<FrozenObservation> {
+    struct Candidate {
+        visible_hwnd: HWND,
+        real_hwnd: HWND,
+        is_ghost: bool,
+    }
+    struct EnumCtx<'a> {
+        ignore_hwnds: &'a [isize],
+        candidates: Vec<Candidate>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut EnumCtx<'_>);
+        let raw = hwnd.0 as isize;
+        if raw == 0 || ctx.ignore_hwnds.contains(&raw) {
+            return BOOL(1);
+        }
+        if !IsWindowVisible(hwnd).as_bool()
+            || is_window_cloaked(hwnd)
+            || IsIconic(hwnd).as_bool()
+        {
+            return BOOL(1);
+        }
+        let cls = window_class_name(hwnd);
+        if is_shell_or_ret_class(&cls) {
+            return BOOL(1);
+        }
+        let is_ghost = cls == "Ghost";
+        let real_hwnd = if is_ghost {
+            let Some(real) = hung_window_from_ghost(hwnd) else {
+                return BOOL(1);
+            };
+            if ctx.ignore_hwnds.contains(&(real.0 as isize)) || IsIconic(real).as_bool() {
+                return BOOL(1);
+            }
+            real
+        } else {
+            hwnd
+        };
+
+        let style = GetWindowLongW(real_hwnd, GWL_STYLE) as u32;
+        let ex_style = GetWindowLongW(real_hwnd, GWL_EXSTYLE) as u32;
+        if (style & WS_CHILD.0) != 0 {
+            return BOOL(1);
+        }
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 && (ex_style & WS_EX_APPWINDOW.0) == 0 {
+            return BOOL(1);
+        }
+        if !is_ghost
+            && GetWindow(real_hwnd, GW_OWNER).is_ok_and(|owner| !owner.is_invalid())
+            && (ex_style & WS_EX_APPWINDOW.0) == 0
+        {
+            return BOOL(1);
+        }
+
+        let win_dpi = GetDpiForWindow(hwnd).max(96);
+        let mut rect_win = RECT::default();
+        let frame = {
+            let mut ext = RECT::default();
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut ext as *mut RECT).cast(),
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .is_ok()
+            {
+                rect_from_win(ext)
+            } else if GetWindowRect(hwnd, &mut rect_win).is_ok() {
+                rect_from_win(rect_win)
+            } else {
+                return BOOL(1);
+            }
+        };
+        if frame.width() < scale_px(120, win_dpi) || frame.height() < scale_px(60, win_dpi) {
+            return BOOL(1);
+        }
+
+        ctx.candidates.push(Candidate {
+            visible_hwnd: hwnd,
+            real_hwnd,
+            is_ghost,
+        });
+        BOOL(1)
+    }
+
+    let mut ctx = EnumCtx {
+        ignore_hwnds,
+        candidates: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_proc),
+            LPARAM((&mut ctx as *mut EnumCtx<'_>).cast::<std::ffi::c_void>() as isize),
+        );
+    }
+
+    let mut seen_pids = HashSet::new();
+    let mut out = Vec::new();
+    for cand in ctx.candidates {
+        let Some((pid, exe_path)) = resolve_window_pid_exe(cand.real_hwnd) else {
+            continue;
+        };
+        if is_protected_process(pid, &exe_path, self_pid) || !seen_pids.insert(pid) {
+            continue;
+        }
+        if !cand.is_ghost && !is_window_frozen(cand.real_hwnd) {
+            continue;
+        }
+        let creation_time = crate::killer::query_create_time(pid);
+        if creation_time == 0 {
+            continue;
+        }
+        let exe_name = exe_filename(&exe_path).to_string();
+        let title_real = window_text(cand.real_hwnd);
+        let title_vis = if title_real.trim().is_empty() && cand.is_ghost {
+            window_text(cand.visible_hwnd)
+        } else {
+            String::new()
+        };
+        let display_name = if !title_real.trim().is_empty() {
+            title_real.trim().to_string()
+        } else if !title_vis.trim().is_empty() {
+            title_vis.trim().to_string()
+        } else {
+            let vinfo = query_version_info_uncached(&exe_path);
+            vinfo
+                .file_description
+                .or(vinfo.product_name)
+                .unwrap_or_else(|| exe_name.clone())
+        };
+        out.push(FrozenObservation {
+            pid,
+            hwnd: cand.real_hwnd.0 as isize,
+            exe_name,
+            display_name,
+            creation_time,
+        });
+    }
+    out
+}
+
+pub fn is_window_still_frozen(hwnd_raw: isize, expected_pid: u32) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+    if unsafe { !IsWindow(hwnd).as_bool() || IsIconic(hwnd).as_bool() } {
+        return false;
+    }
+    let Some((pid, _)) = resolve_window_pid_exe(hwnd) else {
+        return false;
+    };
+    if pid != expected_pid {
+        return false;
+    }
+    is_window_frozen(hwnd)
 }
 
 pub fn find_click_surface(x: i32, y: i32, ignore_hwnd: isize) -> Option<(ClickSurface, isize, Rect)> {
@@ -1610,24 +1845,15 @@ fn resolve_window_close_target(
     desc_cache: &mut HashMap<String, VersionInfo>,
     self_pid: u32,
 ) -> Option<KillTarget> {
-    if unsafe { !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() }
+    let visible_or_hung =
+        unsafe { IsWindowVisible(hwnd).as_bool() || IsHungAppWindow(hwnd).as_bool() };
+    if unsafe { !IsWindow(hwnd).as_bool() }
+        || !visible_or_hung
         || unsafe { IsIconic(hwnd).as_bool() }
     {
         return None;
     }
-    let mut pid = 0u32;
-    unsafe {
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    }
-    let mut exe_path = query_process_image(pid)?;
-    if exe_filename(&exe_path).eq_ignore_ascii_case("applicationframehost.exe") {
-        if let Some(real_pid) = unwrap_uwp_child_pid(hwnd, pid) {
-            if let Some(real_exe) = query_process_image(real_pid) {
-                pid = real_pid;
-                exe_path = real_exe;
-            }
-        }
-    }
+    let (pid, exe_path) = resolve_window_pid_exe(hwnd)?;
     if is_protected_process(pid, &exe_path, self_pid) {
         return None;
     }

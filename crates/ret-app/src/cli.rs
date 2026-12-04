@@ -35,6 +35,8 @@ pub enum Commands {
     Logs(LogsArgs),
     /// Inspect live taskbar buttons and how they match running windows
     ProbeTaskbar(JsonArgs),
+    /// View or configure proactive Freeze Guard settings
+    FreezeGuard(FreezeGuardArgs),
 }
 
 #[derive(Debug, Args)]
@@ -49,6 +51,32 @@ pub struct InstallArgs {
 
 #[derive(Debug, Args)]
 pub struct JsonArgs {
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum FreezeModeArg {
+    Prompt,
+    #[value(alias = "auto_kill")]
+    AutoKill,
+    Off,
+}
+
+#[derive(Debug, Args)]
+pub struct FreezeGuardArgs {
+    #[arg(long, value_enum)]
+    pub mode: Option<FreezeModeArg>,
+    #[arg(long)]
+    pub threshold: Option<u64>,
+    #[arg(long)]
+    pub countdown: Option<u64>,
+    #[arg(long)]
+    pub snooze: Option<u64>,
+    #[arg(long = "ignore-exe")]
+    pub ignore_exe: Vec<String>,
+    #[arg(long = "unignore-exe")]
+    pub unignore_exe: Vec<String>,
     #[arg(long)]
     pub json: bool,
 }

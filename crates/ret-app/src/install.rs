@@ -344,7 +344,12 @@ pub fn uninstall() -> CliResult<UninstallReport> {
         }
     }
 
-    for extra in [mpath, root.join("ret-host.log"), root.join("ret-host.log.1")] {
+    for extra in [
+        mpath,
+        root.join("config.json"),
+        root.join("ret-host.log"),
+        root.join("ret-host.log.1"),
+    ] {
         if extra.exists() {
             if let Ok(meta) = fs::symlink_metadata(&extra) {
                 if !is_reparse_or_link(&meta) && meta.is_file() {

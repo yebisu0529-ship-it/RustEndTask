@@ -1,3 +1,4 @@
+pub mod freeze_guard;
 pub mod i18n;
 pub mod matcher;
 pub mod overlay_state;

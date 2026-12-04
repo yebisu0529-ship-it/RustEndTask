@@ -32,7 +32,7 @@ fn filetime_to_u64(ft: FILETIME) -> u64 {
     ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
 }
 
-fn query_create_time(pid: u32) -> u64 {
+pub(crate) fn query_create_time(pid: u32) -> u64 {
     if pid <= 4 {
         return 0;
     }

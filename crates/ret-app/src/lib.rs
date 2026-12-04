@@ -1,6 +1,8 @@
 pub mod cli;
+pub mod config;
 pub mod diag;
 pub mod error;
+pub mod freeze_ui;
 pub mod hook;
 pub mod host;
 pub mod i18n_win;
@@ -13,11 +15,12 @@ pub mod win_probe;
 use std::process::ExitCode;
 
 use clap::Parser;
+use ret_core::freeze_guard::FreezeGuardMode;
 use ret_core::i18n::Language;
 use ret_core::paths::install_root;
 use serde::Serialize;
 
-use crate::cli::{Cli, Commands};
+use crate::cli::{Cli, Commands, FreezeModeArg};
 use crate::error::{CliError, CliResult};
 use crate::i18n_win::{detect_windows_ui_language, query_preferred_ui_languages};
 use crate::install::{is_in_user_path, is_startup_enabled};
@@ -221,6 +224,57 @@ pub fn run_cli() -> CliResult<ExitCode> {
                         target_info
                     );
                 }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::FreezeGuard(args) => {
+            let mut cfg = config::load_config();
+            let mut changed = false;
+            if let Some(mode) = args.mode {
+                cfg.mode = match mode {
+                    FreezeModeArg::Prompt => FreezeGuardMode::Prompt,
+                    FreezeModeArg::AutoKill => FreezeGuardMode::AutoKill,
+                    FreezeModeArg::Off => FreezeGuardMode::Off,
+                };
+                changed = true;
+            }
+            if let Some(t) = args.threshold {
+                cfg.threshold_secs = t;
+                changed = true;
+            }
+            if let Some(c) = args.countdown {
+                cfg.auto_kill_countdown_secs = c;
+                changed = true;
+            }
+            if let Some(s) = args.snooze {
+                cfg.snooze_secs = s;
+                changed = true;
+            }
+            for exe in &args.ignore_exe {
+                if cfg.add_ignored_exe(exe) {
+                    changed = true;
+                }
+            }
+            for exe in &args.unignore_exe {
+                if cfg.remove_ignored_exe(exe) {
+                    changed = true;
+                }
+            }
+            cfg = cfg.sanitized();
+            if changed {
+                config::save_config(&cfg)?;
+            }
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&cfg)?);
+            } else {
+                println!(
+                    "mode={:?} threshold={}s countdown={}s snooze={}s ignored={:?}",
+                    cfg.mode,
+                    cfg.threshold_secs,
+                    cfg.auto_kill_countdown_secs,
+                    cfg.snooze_secs,
+                    cfg.ignored_exes
+                );
             }
             Ok(ExitCode::SUCCESS)
         }
