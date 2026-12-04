@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ret_core::i18n::{format_end_task, Language};
-use ret_core::overlay_state::{compute_docked_rect, OverlayState, Rect};
+use ret_core::overlay_state::{compute_docked_rect, compute_tray_docked_rect, OverlayState, Rect};
 use serde::Serialize;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
@@ -34,7 +34,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    VK_ESCAPE,
+    VK_ESCAPE, VK_LBUTTON,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
@@ -55,7 +55,7 @@ use crate::diag::log_line;
 use crate::error::{CliError, CliResult, Context};
 use crate::hook::{
     unpack_coord, HookGuard, HOOK_PAUSED, OVERLAY_VISIBLE, WM_RET_ANY_BUTTON_DOWN,
-    WM_RET_RIGHT_CLICK_DOWN, WM_RET_RIGHT_CLICK_UP,
+    WM_RET_LBUTTON_UP, WM_RET_RIGHT_CLICK_DOWN, WM_RET_RIGHT_CLICK_UP,
 };
 use crate::i18n_win::detect_windows_ui_language;
 use crate::install::{is_startup_enabled, set_startup_enabled};
@@ -63,8 +63,9 @@ use crate::killer::kill_pids;
 use crate::overlay_ui::OverlayWindow;
 use crate::reg::wide_null;
 use crate::win_probe::{
-    find_jump_list_popup, is_point_on_taskbar, is_window_cloaked, monitor_info_for_point,
-    spawn_uia_worker, ProbeKind, ProbeRequest, ProbeResult,
+    find_click_surface, find_jump_list_popup, is_window_cloaked, monitor_info_for_point,
+    snapshot_visible_top_level_hwnds, spawn_uia_worker, ClickSurface, ProbeKind, ProbeRequest,
+    ProbeResult,
 };
 
 pub const HOST_MUTEX_NAME: &str = r"Local\RustEndTaskHost_v1";
@@ -245,6 +246,8 @@ unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
 }
 
 struct ShownMeta {
+    surface: ClickSurface,
+    popup_is_menu: bool,
     click_x: i32,
     click_y: i32,
     taskbar_rect: Rect,
@@ -257,10 +260,12 @@ struct ShownMeta {
 }
 
 struct PreCaptureMeta {
+    surface: ClickSurface,
     x: i32,
     y: i32,
     tb_hwnd: isize,
     tb_rect: Rect,
+    pre_existing_hwnds: Vec<isize>,
     at: Instant,
 }
 
@@ -269,6 +274,7 @@ struct HostContext {
     overlay: OverlayWindow,
     state: OverlayState,
     shown_meta: Option<ShownMeta>,
+    overlay_press_at: Option<Instant>,
     last_rdown_tb: Option<PreCaptureMeta>,
     latest_req_id: Arc<AtomicU64>,
     probe_tx: mpsc::SyncSender<ProbeRequest>,
@@ -278,6 +284,7 @@ struct HostContext {
 impl HostContext {
     fn dismiss_overlay(&mut self, host_hwnd: HWND, reason: &str) {
         self.shown_meta = None;
+        self.overlay_press_at = None;
         if self.state.is_visible() {
             log_line(&format!("dismiss reason={reason}"));
             self.overlay.hide();
@@ -286,6 +293,37 @@ impl HostContext {
             unsafe {
                 let _ = KillTimer(host_hwnd, TIMER_WATCH_POPUP);
             }
+        }
+    }
+
+    fn trigger_overlay_click(&mut self, host_hwnd: HWND) {
+        let click_info = match &self.state {
+            OverlayState::Visible {
+                target,
+                jump_list_hwnd,
+                ..
+            } => Some((
+                target.root_pids.clone(),
+                *jump_list_hwnd,
+                self.shown_meta.as_ref().is_some_and(|m| m.popup_is_menu),
+            )),
+            _ => None,
+        };
+        self.dismiss_overlay(host_hwnd, "clicked");
+
+        if let Some((pids, jl_hwnd, popup_is_menu)) = click_info {
+            log_line(&format!("kill triggered pids={pids:?}"));
+            if popup_is_menu {
+                if let Some(jl) = jl_hwnd {
+                    let jh = HWND(jl as *mut std::ffi::c_void);
+                    if unsafe { IsWindow(jh).as_bool() && IsWindowVisible(jh).as_bool() } {
+                        send_escape_key();
+                    }
+                }
+            }
+            thread::spawn(move || {
+                let _ = kill_pids(&pids, true, true);
+            });
         }
     }
 }
@@ -505,26 +543,35 @@ unsafe extern "system" fn host_wnd_proc(
                     ctx.dismiss_overlay(hwnd, "rdown_outside");
                 }
             }
-            if let Some((tb_hwnd, tb_rect)) = is_point_on_taskbar(x, y) {
+            if let Some((surface, tb_hwnd, tb_rect)) = find_click_surface(x, y) {
                 log_line(&format!(
-                    "rdown ({x},{y}) tb_hwnd=0x{tb_hwnd:X} tb=({},{},{},{})",
+                    "rdown surface={surface:?} ({x},{y}) hwnd=0x{tb_hwnd:X} rect=({},{},{},{})",
                     tb_rect.left, tb_rect.top, tb_rect.right, tb_rect.bottom
                 ));
+                let pre_existing_hwnds = if surface == ClickSurface::TrayOverflow {
+                    snapshot_visible_top_level_hwnds()
+                } else {
+                    Vec::new()
+                };
                 ctx.last_rdown_tb = Some(PreCaptureMeta {
+                    surface,
                     x,
                     y,
                     tb_hwnd,
                     tb_rect,
+                    pre_existing_hwnds: pre_existing_hwnds.clone(),
                     at: Instant::now(),
                 });
                 let _ = ctx.probe_tx.try_send(ProbeRequest {
                     kind: ProbeKind::PreCapture,
                     req_id: 0,
+                    surface,
                     click_x: x,
                     click_y: y,
                     taskbar_hwnd: tb_hwnd,
                     taskbar_rect: tb_rect,
                     ignore_hwnd: ctx.overlay.hwnd().0 as isize,
+                    pre_existing_hwnds,
                 });
             } else {
                 ctx.last_rdown_tb = None;
@@ -536,27 +583,41 @@ unsafe extern "system" fn host_wnd_proc(
             let y = unpack_coord(lparam.0 as usize);
             ctx.dismiss_overlay(hwnd, "rup_new_click");
 
-            let rdown_fallback = ctx.last_rdown_tb.take().and_then(|pre| {
-                let near = (pre.x - x).abs() <= 80 && (pre.y - y).abs() <= 80;
-                let fresh = pre.at.elapsed() <= Duration::from_millis(2500);
+            let pre = ctx.last_rdown_tb.take();
+            let rdown_fallback = pre.as_ref().and_then(|p| {
+                let near = (p.x - x).abs() <= 80 && (p.y - y).abs() <= 80;
+                let fresh = p.at.elapsed() <= Duration::from_millis(2500);
                 if near && fresh {
-                    Some((pre.tb_hwnd, pre.tb_rect))
+                    Some((p.surface, p.tb_hwnd, p.tb_rect))
                 } else {
                     None
                 }
             });
 
-            if let Some((tb_hwnd, tb_rect)) = is_point_on_taskbar(x, y).or(rdown_fallback) {
+            if let Some((surface, tb_hwnd, tb_rect)) = find_click_surface(x, y).or(rdown_fallback) {
+                let pre_existing_hwnds = if surface == ClickSurface::TrayOverflow {
+                    pre.as_ref()
+                        .filter(|p| {
+                            p.surface == ClickSurface::TrayOverflow
+                                && p.at.elapsed() <= Duration::from_millis(2500)
+                        })
+                        .map(|p| p.pre_existing_hwnds.clone())
+                        .unwrap_or_else(snapshot_visible_top_level_hwnds)
+                } else {
+                    Vec::new()
+                };
                 let req_id = ctx.latest_req_id.fetch_add(1, Ordering::AcqRel) + 1;
                 ctx.state.on_right_click(req_id, x, y);
                 let _ = ctx.probe_tx.try_send(ProbeRequest {
                     kind: ProbeKind::ShowOnRelease,
                     req_id,
+                    surface,
                     click_x: x,
                     click_y: y,
                     taskbar_hwnd: tb_hwnd,
                     taskbar_rect: tb_rect,
                     ignore_hwnd: ctx.overlay.hwnd().0 as isize,
+                    pre_existing_hwnds,
                 });
             } else {
                 ctx.latest_req_id.fetch_add(1, Ordering::AcqRel);
@@ -568,9 +629,23 @@ unsafe extern "system" fn host_wnd_proc(
             let x = unpack_coord(wparam.0);
             let y = unpack_coord(lparam.0 as usize);
             if let OverlayState::Visible { overlay_rect, .. } = &ctx.state {
-                if !overlay_rect.contains(x, y) {
+                if overlay_rect.contains(x, y) {
+                    ctx.overlay_press_at = Some(Instant::now());
+                } else {
                     ctx.dismiss_overlay(hwnd, "button_down_outside");
                 }
+            }
+            LRESULT(0)
+        }
+        WM_RET_LBUTTON_UP => {
+            let x = unpack_coord(wparam.0);
+            let y = unpack_coord(lparam.0 as usize);
+            let in_overlay = matches!(
+                &ctx.state,
+                OverlayState::Visible { overlay_rect, .. } if overlay_rect.contains(x, y)
+            );
+            if in_overlay && ctx.overlay_press_at.is_some() {
+                ctx.trigger_overlay_click(hwnd);
             }
             LRESULT(0)
         }
@@ -598,24 +673,44 @@ unsafe extern "system" fn host_wnd_proc(
             let label = format_end_task(ctx.lang.strings(), target.root_pids.len());
             let label_w = ctx.overlay.measure_label_width(&label, dpi);
             let jl_rect = res.jump_list.map(|(_, r)| r);
-            let jl_hwnd = res.jump_list.map(|(h, _)| h);
-            let docked = compute_docked_rect(
-                res.click_x,
-                res.click_y,
-                jl_rect,
-                res.taskbar_rect,
-                mon,
-                work,
-                dpi,
-                label_w,
-            );
+            let docked = match res.surface {
+                ClickSurface::Taskbar => compute_docked_rect(
+                    res.click_x,
+                    res.click_y,
+                    jl_rect,
+                    res.taskbar_rect,
+                    mon,
+                    work,
+                    dpi,
+                    label_w,
+                ),
+                ClickSurface::TrayOverflow => compute_tray_docked_rect(
+                    res.click_x,
+                    jl_rect,
+                    res.taskbar_rect,
+                    mon,
+                    dpi,
+                    label_w,
+                ),
+            };
 
-            if ctx.state.on_resolved(res.req_id, Some((target, docked, jl_hwnd))) {
+            if ctx
+                .state
+                .on_resolved(res.req_id, Some((target, docked, res.watch_hwnd)))
+            {
                 log_line(&format!(
-                    "show rect=({},{},{},{}) dpi={dpi} jl={:?} label={label}",
-                    docked.left, docked.top, docked.right, docked.bottom, jl_hwnd
+                    "show surface={:?} rect=({},{},{},{}) dpi={dpi} watch={:?} menu={} label={label}",
+                    res.surface,
+                    docked.left,
+                    docked.top,
+                    docked.right,
+                    docked.bottom,
+                    res.watch_hwnd,
+                    res.popup_is_menu
                 ));
                 ctx.shown_meta = Some(ShownMeta {
+                    surface: res.surface,
+                    popup_is_menu: res.popup_is_menu,
                     click_x: res.click_x,
                     click_y: res.click_y,
                     taskbar_rect: res.taskbar_rect,
@@ -626,6 +721,7 @@ unsafe extern "system" fn host_wnd_proc(
                     label_w,
                     shown_at: Instant::now(),
                 });
+                ctx.overlay_press_at = None;
                 OVERLAY_VISIBLE.store(true, Ordering::Release);
                 ctx.overlay.show_at(docked, &label, dpi);
                 let _ = SetTimer(hwnd, TIMER_WATCH_POPUP, 80, None);
@@ -633,28 +729,7 @@ unsafe extern "system" fn host_wnd_proc(
             LRESULT(0)
         }
         WM_RET_OVERLAY_CLICK => {
-            let click_info = match &ctx.state {
-                OverlayState::Visible {
-                    target,
-                    jump_list_hwnd,
-                    ..
-                } => Some((target.root_pids.clone(), *jump_list_hwnd)),
-                _ => None,
-            };
-            ctx.dismiss_overlay(hwnd, "clicked");
-
-            if let Some((pids, jl_hwnd)) = click_info {
-                log_line(&format!("kill triggered pids={pids:?}"));
-                if let Some(jl) = jl_hwnd {
-                    let jh = HWND(jl as *mut std::ffi::c_void);
-                    if IsWindow(jh).as_bool() && IsWindowVisible(jh).as_bool() {
-                        send_escape_key();
-                    }
-                }
-                thread::spawn(move || {
-                    let _ = kill_pids(&pids, true, true);
-                });
-            }
+            ctx.trigger_overlay_click(hwnd);
             LRESULT(0)
         }
         WM_TIMER => {
@@ -678,7 +753,15 @@ unsafe extern "system" fn host_wnd_proc(
                             .shown_meta
                             .as_ref()
                             .is_none_or(|m| m.shown_at.elapsed() >= Duration::from_millis(300));
-                        if past_grace {
+                        let press_grace = ctx
+                            .overlay_press_at
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(600));
+                        let mut pt = POINT::default();
+                        let lbtn_down_on_overlay =
+                            (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0
+                                && GetCursorPos(&mut pt).is_ok()
+                                && overlay_rect.contains(pt.x, pt.y);
+                        if past_grace && !press_grace && !lbtn_down_on_overlay {
                             let jh = HWND(*jl as *mut std::ffi::c_void);
                             if !IsWindow(jh).as_bool()
                                 || !IsWindowVisible(jh).as_bool()
@@ -689,7 +772,9 @@ unsafe extern "system" fn host_wnd_proc(
                         }
                     } else if !esc_down {
                         if let Some(meta) = &ctx.shown_meta {
-                            if meta.shown_at.elapsed() <= Duration::from_millis(500) {
+                            if meta.surface == ClickSurface::Taskbar
+                                && meta.shown_at.elapsed() <= Duration::from_millis(500)
+                            {
                                 if let Some((found_jl, jl_rect)) = find_jump_list_popup(
                                     meta.click_x,
                                     meta.click_y,
@@ -846,6 +931,7 @@ pub fn run() -> CliResult<ExitCode> {
         overlay,
         state: OverlayState::Hidden,
         shown_meta: None,
+        overlay_press_at: None,
         last_rdown_tb: None,
         latest_req_id,
         probe_tx,

@@ -211,6 +211,61 @@ pub fn compute_docked_rect(
     }
 }
 
+pub fn compute_tray_docked_rect(
+    click_x: i32,
+    popup_rect: Option<Rect>,
+    overflow_rect: Rect,
+    monitor_rect: Rect,
+    dpi: u32,
+    label_width_px: i32,
+) -> Rect {
+    let height = scale_px(40, dpi);
+    let gap = scale_px(6, dpi);
+    let min_width = label_width_px.max(scale_px(196, dpi));
+    let mon_w = monitor_rect.width().max(min_width);
+
+    if let Some(pr) = popup_rect {
+        let width = pr.width().max(min_width).min(mon_w);
+        let left = pr
+            .left
+            .clamp(monitor_rect.left, (monitor_rect.right - width).max(monitor_rect.left));
+        let above = pr.top - gap - height;
+        let below = pr.bottom + gap;
+        let top = if above >= monitor_rect.top {
+            above
+        } else {
+            below
+        }
+        .clamp(monitor_rect.top, (monitor_rect.bottom - height).max(monitor_rect.top));
+
+        return Rect {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        };
+    }
+
+    let width = overflow_rect.width().max(min_width).min(mon_w);
+    let left = (click_x - width / 2)
+        .clamp(monitor_rect.left, (monitor_rect.right - width).max(monitor_rect.left));
+    let above = overflow_rect.top - gap - height;
+    let below = overflow_rect.bottom + gap;
+    let top = if above >= monitor_rect.top {
+        above
+    } else {
+        below
+    }
+    .clamp(monitor_rect.top, (monitor_rect.bottom - height).max(monitor_rect.top));
+
+    Rect {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,5 +358,45 @@ mod tests {
         let docked_fallback = compute_docked_rect(2530, 700, None, right_tb, mon, mon, 96, 180);
         assert!(docked_fallback.right <= right_tb.left);
         assert!(mon.contains(docked_fallback.left, docked_fallback.top));
+    }
+
+    #[test]
+    fn docks_above_and_below_tray_popup_and_overflow_fallback() {
+        let mon = Rect {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        };
+        let overflow = Rect {
+            left: 2155,
+            top: 1038,
+            right: 2389,
+            bottom: 1392,
+        };
+        let native_popup = Rect {
+            left: 2041,
+            top: 1075,
+            right: 2192,
+            bottom: 1103,
+        };
+        let docked_popup = compute_tray_docked_rect(2192, Some(native_popup), overflow, mon, 96, 170);
+        assert_eq!(docked_popup.left, 2041);
+        assert_eq!(docked_popup.bottom, 1075 - 6);
+        assert_eq!(docked_popup.height(), 40);
+        assert_eq!(docked_popup.width(), 196);
+
+        let fallback = compute_tray_docked_rect(2250, None, overflow, mon, 96, 170);
+        assert_eq!(fallback.bottom, 1038 - 6);
+        assert_eq!(fallback.width(), overflow.width());
+
+        let high_popup = Rect {
+            left: 2000,
+            top: 20,
+            right: 2220,
+            bottom: 140,
+        };
+        let flipped = compute_tray_docked_rect(2100, Some(high_popup), overflow, mon, 96, 170);
+        assert_eq!(flipped.top, 140 + 6);
     }
 }

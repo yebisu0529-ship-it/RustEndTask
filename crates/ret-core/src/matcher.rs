@@ -29,6 +29,18 @@ pub enum MatchTier {
     ExeStemOrAumidToken,
     TitleOrDescriptionExact,
     TitleOrDescriptionContains,
+    TrayPopupOwner,
+    TrayTooltipExact,
+    TrayTooltipPrefix,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TrayProcessCandidate {
+    pub pid: u32,
+    pub exe_path: String,
+    pub file_description: Option<String>,
+    pub product_name: Option<String>,
+    pub window_title: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -335,6 +347,162 @@ pub fn match_taskbar_button(
     })
 }
 
+fn is_generic_tray_label(label: &str) -> bool {
+    let low = label.trim().to_ascii_lowercase();
+    matches!(low.as_str(), "windows" | "microsoft")
+}
+
+pub fn tray_tooltip_labels(tooltip: &str) -> Vec<String> {
+    let Some(first_line) = tooltip.lines().map(str::trim).find(|l| !l.is_empty()) else {
+        return Vec::new();
+    };
+    let mut labels = vec![first_line.to_string()];
+
+    let separators = [" - ", " – ", " — ", ": ", " ("];
+    let earliest = separators
+        .iter()
+        .filter_map(|sep| first_line.find(sep))
+        .min();
+    if let Some(idx) = earliest {
+        let lead = first_line[..idx].trim();
+        if !lead.is_empty() && !labels.iter().any(|existing| existing == lead) {
+            labels.push(lead.to_string());
+        }
+    }
+    labels
+}
+
+fn candidate_matches_label_exact(c: &TrayProcessCandidate, label: &str) -> bool {
+    exe_stem(&c.exe_path).eq_ignore_ascii_case(label)
+        || c.file_description
+            .as_deref()
+            .is_some_and(|d| !d.trim().is_empty() && d.trim().eq_ignore_ascii_case(label))
+        || c.product_name
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty() && p.trim().eq_ignore_ascii_case(label))
+        || c.window_title
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty() && t.trim().eq_ignore_ascii_case(label))
+}
+
+fn candidate_matches_label_prefix(c: &TrayProcessCandidate, label_lower: &str) -> bool {
+    let check_field = |field: &str| -> bool {
+        let trimmed = field.trim();
+        if trimmed.chars().count() < 4 {
+            return false;
+        }
+        let low = trimmed.to_lowercase();
+        low.contains(label_lower) || label_lower.contains(&low)
+    };
+    check_field(exe_stem(&c.exe_path))
+        || c.file_description.as_deref().is_some_and(check_field)
+        || c.product_name.as_deref().is_some_and(check_field)
+}
+
+pub fn match_tray_tooltip(
+    tooltip: &str,
+    candidates: &[TrayProcessCandidate],
+    self_pid: u32,
+) -> Option<KillTarget> {
+    let labels = tray_tooltip_labels(tooltip);
+    if labels.is_empty() {
+        return None;
+    }
+
+    let usable_labels: Vec<&str> = labels
+        .iter()
+        .map(String::as_str)
+        .filter(|l| l.chars().count() >= 2 && !is_generic_tray_label(l))
+        .collect();
+    if usable_labels.is_empty() {
+        return None;
+    }
+
+    // Reject if the tooltip explicitly identifies RustEndTask or any protected process.
+    if usable_labels
+        .iter()
+        .any(|l| l.eq_ignore_ascii_case("rustendtask"))
+    {
+        return None;
+    }
+    for c in candidates {
+        if is_protected_process(c.pid, &c.exe_path, self_pid)
+            && usable_labels
+                .iter()
+                .any(|l| candidate_matches_label_exact(c, l))
+        {
+            return None;
+        }
+    }
+
+    let killable: Vec<&TrayProcessCandidate> = candidates
+        .iter()
+        .filter(|c| !is_protected_process(c.pid, &c.exe_path, self_pid))
+        .collect();
+    if killable.is_empty() {
+        return None;
+    }
+
+    let mut exact_hits: Vec<&TrayProcessCandidate> = Vec::new();
+    for c in &killable {
+        if usable_labels
+            .iter()
+            .any(|l| candidate_matches_label_exact(c, l))
+        {
+            exact_hits.push(*c);
+        }
+    }
+
+    let (match_tier, matched) = if !exact_hits.is_empty() {
+        (MatchTier::TrayTooltipExact, exact_hits)
+    } else {
+        let long_labels: Vec<String> = usable_labels
+            .iter()
+            .filter(|l| l.chars().count() >= 4)
+            .map(|l| l.to_lowercase())
+            .collect();
+        if long_labels.is_empty() {
+            return None;
+        }
+        let mut prefix_hits: Vec<&TrayProcessCandidate> = Vec::new();
+        for c in &killable {
+            if long_labels
+                .iter()
+                .any(|l| candidate_matches_label_prefix(c, l))
+            {
+                prefix_hits.push(*c);
+            }
+        }
+        if prefix_hits.is_empty() {
+            return None;
+        }
+        (MatchTier::TrayTooltipPrefix, prefix_hits)
+    };
+
+    // Only match when all candidate hits belong to a single exe image.
+    let first_exe = exe_filename(&matched[0].exe_path);
+    if !matched
+        .iter()
+        .all(|c| exe_filename(&c.exe_path).eq_ignore_ascii_case(first_exe))
+    {
+        return None;
+    }
+
+    let mut root_pids = Vec::new();
+    for c in &matched {
+        if !root_pids.contains(&c.pid) {
+            root_pids.push(c.pid);
+        }
+    }
+
+    Some(KillTarget {
+        display_name: labels[0].clone(),
+        root_pids,
+        window_count: matched.len(),
+        match_tier,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -584,5 +752,82 @@ mod tests {
             is_task_button: true,
         };
         assert!(match_taskbar_button(&explorer_btn, &windows, 9999).is_none());
+    }
+
+    #[test]
+    fn matches_tray_tooltips_and_rejects_protected_or_ambiguous_candidates() {
+        let candidates = vec![
+            TrayProcessCandidate {
+                pid: 1100,
+                exe_path: r"C:\Users\demo\AppData\Local\Microsoft\OneDrive\OneDrive.exe".into(),
+                file_description: Some("Microsoft OneDrive".into()),
+                product_name: Some("Microsoft OneDrive".into()),
+                window_title: None,
+            },
+            TrayProcessCandidate {
+                pid: 2200,
+                exe_path: r"C:\Program Files\Discord\Discord.exe".into(),
+                file_description: Some("Discord".into()),
+                product_name: Some("Discord".into()),
+                window_title: Some("Discord".into()),
+            },
+            TrayProcessCandidate {
+                pid: 3300,
+                exe_path: r"C:\Users\demo\AppData\Local\RustEndTask\bin\ret-host.exe".into(),
+                file_description: Some("RustEndTask Host".into()),
+                product_name: Some("RustEndTask".into()),
+                window_title: Some("RustEndTask Host".into()),
+            },
+            TrayProcessCandidate {
+                pid: 4401,
+                exe_path: r"C:\Apps\Alpha\Helper.exe".into(),
+                file_description: Some("Common Tool Alpha".into()),
+                product_name: Some("Common Tool".into()),
+                window_title: None,
+            },
+            TrayProcessCandidate {
+                pid: 4402,
+                exe_path: r"C:\Apps\Beta\Other.exe".into(),
+                file_description: Some("Common Tool Beta".into()),
+                product_name: Some("Common Tool".into()),
+                window_title: None,
+            },
+        ];
+
+        // Multi-line + status suffix tooltip extracts leading label and matches OneDrive.exe exactly.
+        let od = match_tray_tooltip("OneDrive - Personal\nUp to date", &candidates, 9999)
+            .expect("OneDrive tooltip should match");
+        assert_eq!(od.root_pids, vec![1100]);
+        assert_eq!(od.match_tier, MatchTier::TrayTooltipExact);
+        assert_eq!(od.display_name, "OneDrive - Personal");
+
+        // Tooltip without an exact separator match falls back to prefix matching on a single exe image.
+        let od_prefix = match_tray_tooltip("Microsoft OneDrive Sync\nUp to date", &candidates, 9999)
+            .expect("OneDrive prefix tooltip should match");
+        assert_eq!(od_prefix.root_pids, vec![1100]);
+        assert_eq!(od_prefix.match_tier, MatchTier::TrayTooltipPrefix);
+
+        // Exact exe stem / product name match.
+        let dc = match_tray_tooltip("Discord - Connected (Voice)", &candidates, 9999)
+            .expect("Discord tooltip should match");
+        assert_eq!(dc.root_pids, vec![2200]);
+        assert_eq!(dc.match_tier, MatchTier::TrayTooltipExact);
+
+        // Protected self icon must never match.
+        assert!(match_tray_tooltip(
+            "RustEndTask (タスクバー右クリックでタスクを終了)",
+            &candidates,
+            3300,
+        )
+        .is_none());
+
+        // Ambiguous exact or prefix matches across distinct exe images must return None.
+        assert!(match_tray_tooltip("Common Tool", &candidates, 9999).is_none());
+        assert!(match_tray_tooltip("Common", &candidates, 9999).is_none());
+
+        // Generic standalone or tiny tooltips must return None.
+        assert!(match_tray_tooltip("Windows", &candidates, 9999).is_none());
+        assert!(match_tray_tooltip("Microsoft", &candidates, 9999).is_none());
+        assert!(match_tray_tooltip("x", &candidates, 9999).is_none());
     }
 }

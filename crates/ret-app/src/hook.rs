@@ -8,7 +8,8 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, PostMessageW, PostThreadMessageW,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, MSG, MSLLHOOKSTRUCT,
-    WH_MOUSE_LL, WM_APP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WH_MOUSE_LL, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP,
 };
 
 use crate::error::{CliError, CliResult};
@@ -16,6 +17,7 @@ use crate::error::{CliError, CliResult};
 pub const WM_RET_RIGHT_CLICK_UP: u32 = WM_APP + 10;
 pub const WM_RET_ANY_BUTTON_DOWN: u32 = WM_APP + 11;
 pub const WM_RET_RIGHT_CLICK_DOWN: u32 = WM_APP + 14;
+pub const WM_RET_LBUTTON_UP: u32 = WM_APP + 15;
 
 pub static HOOK_PAUSED: AtomicBool = AtomicBool::new(false);
 pub static OVERLAY_VISIBLE: AtomicBool = AtomicBool::new(false);
@@ -71,6 +73,17 @@ unsafe extern "system" fn low_level_mouse_proc(
                 let _ = PostMessageW(
                     HWND(host_raw as *mut std::ffi::c_void),
                     WM_RET_ANY_BUTTON_DOWN,
+                    WPARAM(pack_coord(info.pt.x)),
+                    LPARAM(pack_coord(info.pt.y) as isize),
+                );
+            }
+        } else if msg == WM_LBUTTONUP && OVERLAY_VISIBLE.load(Ordering::Relaxed) {
+            let host_raw = HOST_HWND_RAW.load(Ordering::Relaxed);
+            if host_raw != 0 {
+                let info = &*(l_param.0 as *const MSLLHOOKSTRUCT);
+                let _ = PostMessageW(
+                    HWND(host_raw as *mut std::ffi::c_void),
+                    WM_RET_LBUTTON_UP,
                     WPARAM(pack_coord(info.pt.x)),
                     LPARAM(pack_coord(info.pt.y) as isize),
                 );
