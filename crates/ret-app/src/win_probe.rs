@@ -5,8 +5,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ret_core::matcher::{
-    exe_filename, is_protected_process, match_taskbar_button, match_tray_tooltip,
-    pick_best_hit_rect, KillTarget, MatchTier, RunningWindow, TaskbarButton, TrayProcessCandidate,
+    exe_filename, is_protected_process, match_cloaked_taskbar_button, match_taskbar_button,
+    match_tray_tooltip, pick_best_hit_rect, KillTarget, MatchTier, RunningWindow, TaskbarButton,
+    TrayProcessCandidate,
 };
 use ret_core::overlay_state::{detect_taskbar_edge, scale_px, Rect, TaskbarEdge};
 use serde::Serialize;
@@ -515,9 +516,12 @@ fn unwrap_uwp_child_pid(frame_hwnd: HWND, host_pid: u32) -> Option<u32> {
     state.real_pid
 }
 
-pub fn enumerate_running_windows(desc_cache: &mut HashMap<String, VersionInfo>) -> Vec<RunningWindow> {
+pub fn enumerate_windows_split(
+    desc_cache: &mut HashMap<String, VersionInfo>,
+) -> (Vec<RunningWindow>, Vec<RunningWindow>) {
     struct EnumCtx<'a> {
-        windows: Vec<RunningWindow>,
+        visible: Vec<RunningWindow>,
+        shell_cloaked: Vec<RunningWindow>,
         desc_cache: &'a mut HashMap<String, VersionInfo>,
     }
 
@@ -543,7 +547,8 @@ pub fn enumerate_running_windows(desc_cache: &mut HashMap<String, VersionInfo>) 
             (&mut cloaked as *mut u32).cast(),
             std::mem::size_of::<u32>() as u32,
         );
-        if cloaked != 0 {
+        // Keep visible (0) and shell-cloaked (2: DWM_CLOAKED_SHELL) windows so minimized/hidden UWP apps remain killable.
+        if cloaked != 0 && cloaked != 2 {
             return BOOL(1);
         }
 
@@ -576,7 +581,7 @@ pub fn enumerate_running_windows(desc_cache: &mut HashMap<String, VersionInfo>) 
         let vinfo = cached_version_info(ctx.desc_cache, &exe_path);
         let file_description = vinfo.file_description.or(vinfo.product_name);
 
-        ctx.windows.push(RunningWindow {
+        let entry = RunningWindow {
             hwnd: hwnd.0 as isize,
             pid,
             exe_path,
@@ -584,12 +589,18 @@ pub fn enumerate_running_windows(desc_cache: &mut HashMap<String, VersionInfo>) 
             window_aumid,
             process_aumid,
             file_description,
-        });
+        };
+        if cloaked == 0 {
+            ctx.visible.push(entry);
+        } else {
+            ctx.shell_cloaked.push(entry);
+        }
         BOOL(1)
     }
 
     let mut ctx = EnumCtx {
-        windows: Vec::new(),
+        visible: Vec::new(),
+        shell_cloaked: Vec::new(),
         desc_cache,
     };
     unsafe {
@@ -598,7 +609,11 @@ pub fn enumerate_running_windows(desc_cache: &mut HashMap<String, VersionInfo>) 
             LPARAM((&mut ctx as *mut EnumCtx<'_>).cast::<std::ffi::c_void>() as isize),
         );
     }
-    ctx.windows
+    (ctx.visible, ctx.shell_cloaked)
+}
+
+pub fn enumerate_running_windows(desc_cache: &mut HashMap<String, VersionInfo>) -> Vec<RunningWindow> {
+    enumerate_windows_split(desc_cache).0
 }
 
 fn jump_list_probe_points(
@@ -960,6 +975,7 @@ fn find_tray_context_menu(
 fn collect_tray_overflow_candidates(
     uia: &IUIAutomation,
     overflow_hwnd: isize,
+    overflow_rect: Rect,
 ) -> Vec<(Rect, String)> {
     let mut out = Vec::new();
     let Ok(root) = (unsafe { uia.ElementFromHandle(HWND(overflow_hwnd as *mut std::ffi::c_void)) })
@@ -977,20 +993,17 @@ fn collect_tray_overflow_candidates(
         let Ok(el) = (unsafe { arr.GetElement(i) }) else {
             continue;
         };
-        let name = unsafe { el.CurrentName() }
+        let aid = unsafe { el.CurrentAutomationId() }
             .map(|b| b.to_string())
             .unwrap_or_default();
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
         let ctrl_type = unsafe { el.CurrentControlType() }.unwrap_or_default();
         let cls = unsafe { el.CurrentClassName() }
             .map(|b| b.to_string())
             .unwrap_or_default();
         let is_tray_btn = ctrl_type == UIA_ButtonControlTypeId
             || cls.contains("NormalButton")
-            || cls.contains("NotifyItem");
+            || cls.contains("NotifyItem")
+            || aid.eq_ignore_ascii_case("NotifyItemIcon");
         if !is_tray_btn {
             continue;
         }
@@ -998,8 +1011,15 @@ fn collect_tray_overflow_candidates(
             continue;
         };
         let rect = rect_from_win(r);
-        if (16..=120).contains(&rect.width()) && (16..=120).contains(&rect.height()) {
-            out.push((rect, trimmed.to_string()));
+        let w = rect.width();
+        let h = rect.height();
+        let is_flyout_pane = rect == overflow_rect
+            || (w >= overflow_rect.width() && h >= overflow_rect.height());
+        if !is_flyout_pane && (16..=400).contains(&w) && (16..=200).contains(&h) {
+            let name = unsafe { el.CurrentName() }
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            out.push((rect, name.trim().to_string()));
         }
     }
     out
@@ -1266,14 +1286,15 @@ pub fn probe_all_taskbar_buttons() -> TaskbarProbeReport {
     let should_uninit = coinit.is_ok();
     let self_pid = unsafe { GetCurrentProcessId() };
     let mut desc_cache = HashMap::new();
-    let windows = enumerate_running_windows(&mut desc_cache);
+    let (visible_windows, shell_cloaked) = enumerate_windows_split(&mut desc_cache);
     let mut buttons = Vec::new();
 
     if let Ok(uia) = unsafe { CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_ALL) }
     {
         for (tb_hwnd, tb_cls, _) in find_visible_taskbars() {
             for (rect, btn) in collect_taskbar_candidates(&uia, tb_hwnd) {
-                let matched_target = match_taskbar_button(&btn, &windows, self_pid);
+                let matched_target = match_taskbar_button(&btn, &visible_windows, self_pid)
+                    .or_else(|| match_cloaked_taskbar_button(&btn, &shell_cloaked, self_pid));
                 buttons.push(TaskbarButtonProbe {
                     taskbar_class: tb_cls.clone(),
                     automation_id: btn.automation_id,
@@ -1288,10 +1309,17 @@ pub fn probe_all_taskbar_buttons() -> TaskbarProbeReport {
 
         let flyouts = find_visible_overflow_flyouts();
         if !flyouts.is_empty() {
-            let candidates = enumerate_tray_process_candidates(&mut desc_cache, &windows);
-            for (ov_hwnd, ov_cls, _) in flyouts {
-                for (rect, icon_name) in collect_tray_overflow_candidates(&uia, ov_hwnd) {
-                    let matched_target = match_tray_tooltip(&icon_name, &candidates, self_pid);
+            let candidates =
+                enumerate_tray_process_candidates(&mut desc_cache, &visible_windows);
+            for (ov_hwnd, ov_cls, ov_rect) in flyouts {
+                for (rect, icon_name) in
+                    collect_tray_overflow_candidates(&uia, ov_hwnd, ov_rect)
+                {
+                    let matched_target = if icon_name.is_empty() {
+                        None
+                    } else {
+                        match_tray_tooltip(&icon_name, &candidates, self_pid)
+                    };
                     buttons.push(TaskbarButtonProbe {
                         taskbar_class: ov_cls.clone(),
                         automation_id: "NotifyItemIcon".into(),
@@ -1311,7 +1339,7 @@ pub fn probe_all_taskbar_buttons() -> TaskbarProbeReport {
     }
 
     TaskbarProbeReport {
-        running_window_count: windows.len(),
+        running_window_count: visible_windows.len() + shell_cloaked.len(),
         buttons,
     }
 }
@@ -1342,13 +1370,23 @@ fn resolve_target_once(
             return None;
         }
     };
-    let windows = enumerate_running_windows(desc_cache);
-    let win_count = windows.len();
-    let target = match_taskbar_button(&btn, &windows, self_pid);
+    let (visible, shell_cloaked) = enumerate_windows_split(desc_cache);
+    let win_count = visible.len() + shell_cloaked.len();
+    let (target, via_cloaked) = match match_taskbar_button(&btn, &visible, self_pid) {
+        Some(t) => (Some(t), false),
+        None => (
+            match_cloaked_taskbar_button(&btn, &shell_cloaked, self_pid),
+            true,
+        ),
+    };
     match &target {
         Some(t) => log_line(&format!(
-            "match ok mode={mode} tier={:?} pids={:?} aid={} name={}",
-            t.match_tier, t.root_pids, btn.automation_id, btn.name
+            "match ok mode={mode}{} tier={:?} pids={:?} aid={} name={}",
+            if via_cloaked { "+cloaked_uwp" } else { "" },
+            t.match_tier,
+            t.root_pids,
+            btn.automation_id,
+            btn.name
         )),
         None => log_line(&format!(
             "match none mode={mode} windows={win_count} aid={} expanded={:?} cls={} name={}",
@@ -1361,6 +1399,7 @@ fn resolve_target_once(
 fn hit_test_tray_overflow_icon(
     uia: &Option<IUIAutomation>,
     overflow_hwnd: isize,
+    overflow_rect: Rect,
     x: i32,
     y: i32,
 ) -> Option<String> {
@@ -1368,7 +1407,7 @@ fn hit_test_tray_overflow_icon(
         log_line("uia unavailable for tray overflow");
         return None;
     };
-    let candidates = collect_tray_overflow_candidates(u, overflow_hwnd);
+    let candidates = collect_tray_overflow_candidates(u, overflow_hwnd, overflow_rect);
     let count = candidates.len();
     if let Some(idx) = pick_best_hit_rect(x, y, &candidates, 3) {
         let name = candidates.into_iter().nth(idx).map(|(_, n)| n);
@@ -1432,6 +1471,7 @@ pub fn spawn_uia_worker(
                             let icon_name = hit_test_tray_overflow_icon(
                                 &uia,
                                 req.taskbar_hwnd,
+                                req.taskbar_rect,
                                 req.click_x,
                                 req.click_y,
                             );
@@ -1546,6 +1586,7 @@ pub fn spawn_uia_worker(
                                         hit_test_tray_overflow_icon(
                                             &uia,
                                             req.taskbar_hwnd,
+                                            req.taskbar_rect,
                                             req.click_x,
                                             req.click_y,
                                         ),
@@ -1558,84 +1599,99 @@ pub fn spawn_uia_worker(
                                 let mut watch_hwnd: Option<isize> = None;
                                 let mut popup_is_menu = false;
 
-                                if let Some(icon_label) = icon_name {
-                                    let mut found_popup: Option<TrayPopupInfo> = None;
-                                    let mut saw_protected = false;
-                                    let deadline = Instant::now() + Duration::from_millis(280);
-                                    loop {
-                                        if req.req_id != latest_req_id.load(Ordering::Acquire) {
-                                            break;
-                                        }
-                                        let (popup, prot) = find_tray_context_menu(
-                                            req.click_x,
-                                            req.click_y,
-                                            req.taskbar_hwnd,
-                                            req.taskbar_rect,
-                                            req.ignore_hwnd,
-                                            &pre_hwnds,
-                                            self_pid,
-                                        );
-                                        if let Some(p) = popup {
-                                            found_popup = Some(p);
-                                            break;
-                                        }
-                                        if prot {
-                                            saw_protected = true;
-                                            break;
-                                        }
-                                        if Instant::now() >= deadline {
-                                            break;
-                                        }
-                                        thread::sleep(Duration::from_millis(20));
+                                // Always poll for a fresh non-protected tray context menu popup,
+                                // even when UIA icon name was empty or omitted.
+                                let mut found_popup: Option<TrayPopupInfo> = None;
+                                let mut saw_protected = false;
+                                let deadline = Instant::now() + Duration::from_millis(280);
+                                loop {
+                                    if req.req_id != latest_req_id.load(Ordering::Acquire) {
+                                        break;
                                     }
+                                    let (popup, prot) = find_tray_context_menu(
+                                        req.click_x,
+                                        req.click_y,
+                                        req.taskbar_hwnd,
+                                        req.taskbar_rect,
+                                        req.ignore_hwnd,
+                                        &pre_hwnds,
+                                        self_pid,
+                                    );
+                                    if let Some(p) = popup {
+                                        found_popup = Some(p);
+                                        break;
+                                    }
+                                    if prot {
+                                        saw_protected = true;
+                                        break;
+                                    }
+                                    if Instant::now() >= deadline {
+                                        break;
+                                    }
+                                    thread::sleep(Duration::from_millis(20));
+                                }
 
-                                    if let Some(p) = found_popup {
-                                        log_line(&format!(
-                                            "tray_popup ok pid={} cls={} exe={} label={}",
-                                            p.pid,
-                                            p.class_name,
-                                            exe_filename(&p.exe_path),
-                                            icon_label
-                                        ));
-                                        target = Some(KillTarget {
-                                            display_name: icon_label,
-                                            root_pids: vec![p.pid],
-                                            window_count: 1,
-                                            match_tier: MatchTier::TrayPopupOwner,
+                                let trimmed_icon = icon_name
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+
+                                if let Some(p) = found_popup {
+                                    let display_name = trimmed_icon
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| {
+                                            let vinfo =
+                                                cached_version_info(&mut desc_cache, &p.exe_path);
+                                            vinfo
+                                                .file_description
+                                                .or(vinfo.product_name)
+                                                .unwrap_or_else(|| {
+                                                    exe_filename(&p.exe_path).to_string()
+                                                })
                                         });
-                                        jump_list = Some((p.hwnd, p.rect));
-                                        watch_hwnd = Some(p.hwnd);
-                                        popup_is_menu = true;
-                                    } else if saw_protected {
-                                        log_line(&format!(
-                                            "tray_popup protected_menu ignored label={icon_label}"
-                                        ));
-                                    } else {
-                                        let windows = enumerate_running_windows(&mut desc_cache);
-                                        let candidates = enumerate_tray_process_candidates(
-                                            &mut desc_cache,
-                                            &windows,
-                                        );
-                                        let matched = match_tray_tooltip(
-                                            &icon_label,
-                                            &candidates,
-                                            self_pid,
-                                        );
-                                        match &matched {
-                                            Some(t) => {
-                                                log_line(&format!(
-                                                    "tray_tooltip ok tier={:?} pids={:?} label={}",
-                                                    t.match_tier, t.root_pids, icon_label
-                                                ));
-                                                target = Some(t.clone());
-                                                watch_hwnd = Some(req.taskbar_hwnd);
-                                                popup_is_menu = false;
-                                            }
-                                            None => {
-                                                log_line(&format!(
-                                                    "tray_tooltip none label={icon_label}"
-                                                ));
-                                            }
+                                    log_line(&format!(
+                                        "tray_popup ok pid={} cls={} exe={} label={}",
+                                        p.pid,
+                                        p.class_name,
+                                        exe_filename(&p.exe_path),
+                                        display_name
+                                    ));
+                                    target = Some(KillTarget {
+                                        display_name,
+                                        root_pids: vec![p.pid],
+                                        window_count: 1,
+                                        match_tier: MatchTier::TrayPopupOwner,
+                                    });
+                                    jump_list = Some((p.hwnd, p.rect));
+                                    watch_hwnd = Some(p.hwnd);
+                                    popup_is_menu = true;
+                                } else if saw_protected {
+                                    log_line(&format!(
+                                        "tray_popup protected_menu ignored label={}",
+                                        trimmed_icon.unwrap_or("")
+                                    ));
+                                } else if let Some(icon_label) = trimmed_icon {
+                                    let windows = enumerate_running_windows(&mut desc_cache);
+                                    let candidates = enumerate_tray_process_candidates(
+                                        &mut desc_cache,
+                                        &windows,
+                                    );
+                                    let matched =
+                                        match_tray_tooltip(icon_label, &candidates, self_pid);
+                                    match &matched {
+                                        Some(t) => {
+                                            log_line(&format!(
+                                                "tray_tooltip ok tier={:?} pids={:?} label={}",
+                                                t.match_tier, t.root_pids, icon_label
+                                            ));
+                                            target = Some(t.clone());
+                                            watch_hwnd = Some(req.taskbar_hwnd);
+                                            popup_is_menu = false;
+                                        }
+                                        None => {
+                                            log_line(&format!(
+                                                "tray_tooltip none label={icon_label}"
+                                            ));
                                         }
                                     }
                                 }

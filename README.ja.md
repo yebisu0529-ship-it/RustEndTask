@@ -46,7 +46,7 @@ irm https://raw.githubusercontent.com/yebisu0529-ship-it/RustEndTask/main/instal
 - `-NoStartup`: Windows 起動時の自動実行登録をスキップ
 - `-NoPath`: ユーザー `PATH` への追加をスキップ
 - `-NoStart`: ファイル配置のみ行い常駐プロセスを起動しない
-- `-Version v0.1.4`: 指定バージョンのリリースを導入
+- `-Version v0.1.5`: 指定バージョンのリリースを導入
 - `-InstallDir <Path>`: インストール先ディレクトリを変更（既定: `%LOCALAPPDATA%\RustEndTask`）
 - `-Uninstall`: `-InstallDir`（または既定先）からアンインストール
 
@@ -107,7 +107,7 @@ ret probe-taskbar [--json]
 
 ## バイナリサイズ
 
-`v0.1.4` リリースバイナリの目安サイズ（`lto = "fat"`, `codegen-units = 1`, `opt-level = 3`, `strip = true`）:
+`v0.1.5` リリースバイナリの目安サイズ（`lto = "fat"`, `codegen-units = 1`, `opt-level = 3`, `strip = true`）:
 
 - `ret-host.exe` (常駐トレイ / フック本体): `約 490 KiB`
 - `ret.exe` (CLI / インストーラー): `約 1.16 MiB`

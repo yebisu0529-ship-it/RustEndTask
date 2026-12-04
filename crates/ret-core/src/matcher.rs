@@ -157,6 +157,30 @@ pub fn strip_running_window_suffix(uia_name: &str) -> &str {
     trimmed
 }
 
+pub fn has_running_window_suffix(uia_name: &str) -> bool {
+    let trimmed = uia_name.trim();
+    !trimmed.is_empty() && strip_running_window_suffix(trimmed) != trimmed
+}
+
+pub fn match_cloaked_taskbar_button(
+    button: &TaskbarButton,
+    cloaked_windows: &[RunningWindow],
+    self_pid: u32,
+) -> Option<KillTarget> {
+    if !has_running_window_suffix(&button.name) {
+        return None;
+    }
+    let target = match_taskbar_button(button, cloaked_windows, self_pid)?;
+    if matches!(
+        target.match_tier,
+        MatchTier::ExactAumid | MatchTier::ExactExePath
+    ) {
+        Some(target)
+    } else {
+        None
+    }
+}
+
 pub fn pick_best_hit_rect<T>(x: i32, y: i32, items: &[(Rect, T)], tolerance: i32) -> Option<usize> {
     let mut best: Option<(i64, usize)> = None;
     for (idx, (rect, _)) in items.iter().enumerate() {
@@ -829,5 +853,51 @@ mod tests {
         assert!(match_tray_tooltip("Windows", &candidates, 9999).is_none());
         assert!(match_tray_tooltip("Microsoft", &candidates, 9999).is_none());
         assert!(match_tray_tooltip("x", &candidates, 9999).is_none());
+    }
+
+    #[test]
+    fn matches_shell_cloaked_running_uwp_only_when_button_indicates_running_window() {
+        let cloaked = vec![
+            win(
+                10,
+                26488,
+                r"C:\Windows\SystemApps\Microsoft.SecHealthUI_8wekyb3d8bbwe\SecHealthUI.exe",
+                "Windows セキュリティ",
+                Some("Microsoft.SecHealthUI_8wekyb3d8bbwe!SecHealthUI"),
+                Some("Microsoft.SecHealthUI_8wekyb3d8bbwe!SecHealthUI"),
+                Some("Windows Security"),
+            ),
+            win(
+                11,
+                27000,
+                r"C:\Program Files\WindowsApps\Microsoft.WindowsStore\WinStore.App.exe",
+                "Microsoft Store",
+                Some("Microsoft.WindowsStore_8wekyb3d8bbwe!App"),
+                Some("Microsoft.WindowsStore_8wekyb3d8bbwe!App"),
+                Some("Microsoft Store"),
+            ),
+        ];
+
+        let running_sec = TaskbarButton {
+            automation_id: "Appid: Microsoft.SecHealthUI_8wekyb3d8bbwe!SecHealthUI".into(),
+            expanded_appid: Some("Microsoft.SecHealthUI_8wekyb3d8bbwe!SecHealthUI".into()),
+            name: "Windows セキュリティ - 1 個の実行中ウィンドウ".into(),
+            class_name: "Taskbar.TaskListButtonAutomationPeer".into(),
+            is_task_button: true,
+        };
+        let sec_hit = match_cloaked_taskbar_button(&running_sec, &cloaked, 9999)
+            .expect("running cloaked SecHealthUI should match at ExactAumid");
+        assert_eq!(sec_hit.root_pids, vec![26488]);
+        assert_eq!(sec_hit.match_tier, MatchTier::ExactAumid);
+
+        // Pinned-not-running Store app must return None even if suspended/cloaked UWP process exists.
+        let pinned_store = TaskbarButton {
+            automation_id: "Appid: Microsoft.WindowsStore_8wekyb3d8bbwe!App".into(),
+            expanded_appid: Some("Microsoft.WindowsStore_8wekyb3d8bbwe!App".into()),
+            name: "Microsoft Store 固定済み".into(),
+            class_name: "Taskbar.TaskListButtonAutomationPeer".into(),
+            is_task_button: true,
+        };
+        assert!(match_cloaked_taskbar_button(&pinned_store, &cloaked, 9999).is_none());
     }
 }

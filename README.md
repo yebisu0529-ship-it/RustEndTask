@@ -46,7 +46,7 @@ This downloads the latest release ZIP from GitHub Releases, verifies its SHA-256
 - `-NoStartup`: skip registering Windows startup autorun
 - `-NoPath`: skip adding `%LOCALAPPDATA%\RustEndTask\bin` to user `PATH`
 - `-NoStart`: install files without starting `ret-host.exe`
-- `-Version v0.1.4`: install a specific release tag
+- `-Version v0.1.5`: install a specific release tag
 - `-InstallDir <Path>`: override install location (default `%LOCALAPPDATA%\RustEndTask`)
 - `-Uninstall`: uninstall from `-InstallDir` (or default `%LOCALAPPDATA%\RustEndTask`)
 
@@ -107,7 +107,7 @@ ret probe-taskbar [--json]
 
 ## Footprint
 
-Approximate `v0.1.4` release binary sizes (`lto = "fat"`, `codegen-units = 1`, `opt-level = 3`, `strip = true`):
+Approximate `v0.1.5` release binary sizes (`lto = "fat"`, `codegen-units = 1`, `opt-level = 3`, `strip = true`):
 
 - `ret-host.exe` (resident tray & hook daemon): `~490 KiB`
 - `ret.exe` (CLI & installer): `~1.16 MiB`

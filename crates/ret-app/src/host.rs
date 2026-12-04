@@ -549,7 +549,16 @@ unsafe extern "system" fn host_wnd_proc(
                     tb_rect.left, tb_rect.top, tb_rect.right, tb_rect.bottom
                 ));
                 let pre_existing_hwnds = if surface == ClickSurface::TrayOverflow {
-                    snapshot_visible_top_level_hwnds()
+                    ctx.last_rdown_tb
+                        .as_ref()
+                        .filter(|p| {
+                            p.surface == ClickSurface::TrayOverflow
+                                && p.at.elapsed() < Duration::from_millis(150)
+                                && (p.x - x).abs() <= 20
+                                && (p.y - y).abs() <= 20
+                        })
+                        .map(|p| p.pre_existing_hwnds.clone())
+                        .unwrap_or_else(snapshot_visible_top_level_hwnds)
                 } else {
                     Vec::new()
                 };
