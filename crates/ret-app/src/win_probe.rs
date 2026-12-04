@@ -9,11 +9,14 @@ use ret_core::matcher::{
     match_tray_tooltip, pick_best_hit_rect, KillTarget, MatchTier, RunningWindow, TaskbarButton,
     TrayProcessCandidate,
 };
-use ret_core::overlay_state::{detect_taskbar_edge, scale_px, Rect, TaskbarEdge};
+use ret_core::overlay_state::{compute_close_button_rect, detect_taskbar_edge, scale_px, Rect, TaskbarEdge};
 use serde::Serialize;
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CAPTION_BUTTON_BOUNDS, DWMWA_CLOAKED,
+    DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -34,14 +37,16 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationTreeWalker, TreeScope_Descendants,
     UIA_ButtonControlTypeId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
 };
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW, GetWindow, GetWindowLongW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
-    IsWindowVisible, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GW_OWNER, WS_EX_APPWINDOW,
-    WS_EX_TOOLWINDOW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed, SendMessageTimeoutW,
+    WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HTCLOSE, HTHELP, HTMAXBUTTON,
+    HTMINBUTTON, SMTO_ABORTIFHUNG, SMTO_NORMAL, WM_NCHITTEST, WS_CAPTION, WS_CHILD,
+    WS_EX_APPWINDOW, WS_EX_LAYOUTRTL, WS_EX_TOOLWINDOW, WS_SYSMENU,
 };
 
 use crate::diag::log_line;
@@ -52,6 +57,7 @@ use crate::reg::wide_null;
 pub enum ClickSurface {
     Taskbar,
     TrayOverflow,
+    WindowCloseButton,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -406,7 +412,150 @@ fn find_visible_overflow_flyouts() -> Vec<(isize, String, Rect)> {
     flyouts.0
 }
 
-pub fn find_click_surface(x: i32, y: i32) -> Option<(ClickSurface, isize, Rect)> {
+fn query_visible_frame(hwnd: HWND, monitor: Rect) -> Option<Rect> {
+    let mut r = RECT::default();
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut r as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+    };
+    let mut frame = if ok.is_ok() {
+        rect_from_win(r)
+    } else {
+        if unsafe { GetWindowRect(hwnd, &mut r) }.is_err() {
+            return None;
+        }
+        rect_from_win(r)
+    };
+    if unsafe { IsZoomed(hwnd) }.as_bool() {
+        frame = Rect {
+            left: frame.left.max(monitor.left),
+            top: frame.top.max(monitor.top),
+            right: frame.right.min(monitor.right),
+            bottom: frame.bottom.min(monitor.bottom),
+        };
+    }
+    if frame.width() > 0 && frame.height() > 0 {
+        Some(frame)
+    } else {
+        None
+    }
+}
+
+fn query_caption_button_bounds(hwnd: HWND) -> Option<Rect> {
+    let mut r = RECT::default();
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_BUTTON_BOUNDS,
+            (&mut r as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+    };
+    if ok.is_ok() {
+        let rect = rect_from_win(r);
+        if rect.width() > 0 && rect.height() > 0 {
+            return Some(rect);
+        }
+    }
+    None
+}
+
+fn hit_test_window_close_surface(
+    x: i32,
+    y: i32,
+    ignore_hwnd: isize,
+    self_pid: u32,
+) -> Option<(isize, Rect)> {
+    let hit = unsafe { WindowFromPoint(POINT { x, y }) };
+    if hit.is_invalid() {
+        return None;
+    }
+    let root_anc = unsafe { GetAncestor(hit, GA_ROOT) };
+    let root = if root_anc.is_invalid() { hit } else { root_anc };
+    if root.is_invalid() || (root.0 as isize) == ignore_hwnd {
+        return None;
+    }
+    if unsafe { !IsWindowVisible(root).as_bool() }
+        || is_window_cloaked(root)
+        || unsafe { IsIconic(root).as_bool() }
+    {
+        return None;
+    }
+
+    let cls = window_class_name(root);
+    if matches!(
+        cls.as_str(),
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "NotifyIconOverflowWindow"
+            | "Progman"
+            | "WorkerW"
+            | "#32768"
+            | "Tooltips_class32"
+            | "tooltips_class32"
+            | "TaskListThumbnailWnd"
+            | "SysShadow"
+    ) {
+        return None;
+    }
+
+    let style = unsafe { GetWindowLongW(root, GWL_STYLE) } as u32;
+    let ex_style = unsafe { GetWindowLongW(root, GWL_EXSTYLE) } as u32;
+    if (style & WS_SYSMENU.0) == 0 || (style & WS_CHILD.0) != 0 {
+        return None;
+    }
+    if (ex_style & WS_EX_TOOLWINDOW.0) != 0 && (ex_style & WS_EX_APPWINDOW.0) == 0 {
+        return None;
+    }
+
+    let (monitor, _, mon_dpi) = monitor_info_for_point(x, y);
+    let win_dpi = unsafe { GetDpiForWindow(root) };
+    let dpi = if win_dpi >= 96 { win_dpi } else { mon_dpi.max(96) };
+    let visible_frame = query_visible_frame(root, monitor)?;
+    if visible_frame.width() < scale_px(120, dpi) || visible_frame.height() < scale_px(60, dpi) {
+        return None;
+    }
+    if (style & WS_CAPTION.0) == 0 && visible_frame == monitor {
+        return None;
+    }
+
+    let is_rtl = (ex_style & WS_EX_LAYOUTRTL.0) != 0;
+    let close_rect = compute_close_button_rect(
+        visible_frame,
+        query_caption_button_bounds(root),
+        dpi,
+        is_rtl,
+    );
+    if !close_rect.contains(x, y) {
+        return None;
+    }
+
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(root, Some(&mut pid));
+    }
+    let mut exe_path = query_process_image(pid)?;
+    if exe_filename(&exe_path).eq_ignore_ascii_case("applicationframehost.exe") {
+        if let Some(real_pid) = unwrap_uwp_child_pid(root, pid) {
+            if let Some(real_exe) = query_process_image(real_pid) {
+                pid = real_pid;
+                exe_path = real_exe;
+            }
+        }
+    }
+    if is_protected_process(pid, &exe_path, self_pid) {
+        return None;
+    }
+
+    Some((root.0 as isize, close_rect))
+}
+
+pub fn find_click_surface(x: i32, y: i32, ignore_hwnd: isize) -> Option<(ClickSurface, isize, Rect)> {
     let flyouts = find_visible_overflow_flyouts();
     if let Some((ov_hwnd, _, ov_rect)) = flyouts.into_iter().find(|(_, _, r)| r.contains(x, y)) {
         let hit = unsafe { WindowFromPoint(POINT { x, y }) };
@@ -437,7 +586,13 @@ pub fn find_click_surface(x: i32, y: i32) -> Option<(ClickSurface, isize, Rect)>
         return None;
     }
 
-    is_point_on_taskbar(x, y).map(|(h, r)| (ClickSurface::Taskbar, h, r))
+    if let Some((h, r)) = is_point_on_taskbar(x, y) {
+        return Some((ClickSurface::Taskbar, h, r));
+    }
+
+    let self_pid = unsafe { GetCurrentProcessId() };
+    hit_test_window_close_surface(x, y, ignore_hwnd, self_pid)
+        .map(|(h, r)| (ClickSurface::WindowCloseButton, h, r))
 }
 
 pub fn snapshot_visible_top_level_hwnds() -> Vec<isize> {
@@ -1352,6 +1507,7 @@ struct CachedPreCapture {
     target: Option<KillTarget>,
     tray_icon_name: Option<String>,
     pre_existing_hwnds: Vec<isize>,
+    unresponsive: bool,
 }
 
 fn resolve_target_once(
@@ -1419,6 +1575,184 @@ fn hit_test_tray_overflow_icon(
     None
 }
 
+fn verify_window_close_click(hwnd: HWND, x: i32, y: i32) -> Option<bool> {
+    if unsafe { IsHungAppWindow(hwnd) }.as_bool() {
+        return Some(true);
+    }
+    let packed = ((((y as i16) as u16) as u32) << 16) | (((x as i16) as u16) as u32);
+    let mut res: usize = 0;
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_NCHITTEST,
+            WPARAM(0),
+            LPARAM((packed as usize) as isize),
+            SMTO_ABORTIFHUNG | SMTO_NORMAL,
+            50,
+            Some(&mut res),
+        )
+    };
+    if sent.0 == 0 {
+        return Some(true);
+    }
+    let ht = (res as u32) as i32;
+    if ht == HTCLOSE as i32
+        || !(ht == HTMAXBUTTON as i32 || ht == HTMINBUTTON as i32 || ht == HTHELP as i32)
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn resolve_window_close_target(
+    hwnd: HWND,
+    desc_cache: &mut HashMap<String, VersionInfo>,
+    self_pid: u32,
+) -> Option<KillTarget> {
+    if unsafe { !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() }
+        || unsafe { IsIconic(hwnd).as_bool() }
+    {
+        return None;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    let mut exe_path = query_process_image(pid)?;
+    if exe_filename(&exe_path).eq_ignore_ascii_case("applicationframehost.exe") {
+        if let Some(real_pid) = unwrap_uwp_child_pid(hwnd, pid) {
+            if let Some(real_exe) = query_process_image(real_pid) {
+                pid = real_pid;
+                exe_path = real_exe;
+            }
+        }
+    }
+    if is_protected_process(pid, &exe_path, self_pid) {
+        return None;
+    }
+    let title = window_text(hwnd);
+    let display_name = if !title.trim().is_empty() {
+        title.trim().to_string()
+    } else {
+        let vinfo = cached_version_info(desc_cache, &exe_path);
+        vinfo
+            .file_description
+            .or(vinfo.product_name)
+            .unwrap_or_else(|| exe_filename(&exe_path).to_string())
+    };
+    Some(KillTarget {
+        display_name,
+        root_pids: vec![pid],
+        window_count: 1,
+        match_tier: MatchTier::WindowCloseButton,
+    })
+}
+
+fn find_close_button_system_menu(
+    click_x: i32,
+    click_y: i32,
+    target_hwnd: isize,
+    ignore_hwnd: isize,
+    pre_existing_hwnds: &[isize],
+) -> Option<(isize, Rect)> {
+    struct SysMenuCtx<'a> {
+        click_x: i32,
+        click_y: i32,
+        target_hwnd: isize,
+        ignore_hwnd: isize,
+        pre_existing_hwnds: &'a [isize],
+        best: Option<(i64, isize, Rect)>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut SysMenuCtx<'_>);
+        let raw = hwnd.0 as isize;
+        if raw == 0 || raw == ctx.ignore_hwnd || raw == ctx.target_hwnd {
+            return BOOL(1);
+        }
+        if !IsWindow(hwnd).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+            || is_window_cloaked(hwnd)
+        {
+            return BOOL(1);
+        }
+        if window_class_name(hwnd) != "#32768" {
+            return BOOL(1);
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_err() {
+            return BOOL(1);
+        }
+        let rect = rect_from_win(r);
+        let w = rect.width();
+        let h = rect.height();
+        if !(60..=600).contains(&w) || !(20..=800).contains(&h) {
+            return BOOL(1);
+        }
+        let edge_dist_x = if ctx.click_x >= rect.left && ctx.click_x <= rect.right {
+            0
+        } else {
+            (ctx.click_x - rect.left)
+                .abs()
+                .min((ctx.click_x - rect.right).abs()) as i64
+        };
+        let edge_dist_y = if ctx.click_y >= rect.top && ctx.click_y <= rect.bottom {
+            0
+        } else {
+            (ctx.click_y - rect.top)
+                .abs()
+                .min((ctx.click_y - rect.bottom).abs()) as i64
+        };
+        if edge_dist_x > 200 || edge_dist_y > 200 {
+            return BOOL(1);
+        }
+        let fresh_penalty = if ctx.pre_existing_hwnds.contains(&raw) {
+            100
+        } else {
+            0
+        };
+        let score = edge_dist_x + edge_dist_y + fresh_penalty;
+        if ctx.best.as_ref().is_none_or(|(best_score, _, _)| score < *best_score) {
+            ctx.best = Some((score, raw, rect));
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = SysMenuCtx {
+        click_x,
+        click_y,
+        target_hwnd,
+        ignore_hwnd,
+        pre_existing_hwnds,
+        best: None,
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_proc),
+            LPARAM((&mut ctx as *mut SysMenuCtx<'_>).cast::<std::ffi::c_void>() as isize),
+        );
+    }
+    ctx.best.map(|(_, h, r)| (h, r))
+}
+
+fn coalesce_probe_batch(
+    first: ProbeRequest,
+    rest: impl IntoIterator<Item = ProbeRequest>,
+) -> ProbeRequest {
+    let mut pending_show: Option<ProbeRequest> = None;
+    let mut pending_pre: Option<ProbeRequest> = None;
+    for req in std::iter::once(first).chain(rest) {
+        match req.kind {
+            ProbeKind::ShowOnRelease => pending_show = Some(req),
+            ProbeKind::PreCapture => pending_pre = Some(req),
+        }
+    }
+    pending_show
+        .or(pending_pre)
+        .expect("coalesce_probe_batch always receives at least one request")
+}
+
 pub fn spawn_uia_worker(
     latest_req_id: Arc<AtomicU64>,
     on_result: Arc<dyn Fn(ProbeResult) + Send + Sync>,
@@ -1442,10 +1776,12 @@ pub fn spawn_uia_worker(
             let mut desc_cache: HashMap<String, VersionInfo> = HashMap::new();
             let mut cached: Option<CachedPreCapture> = None;
 
-            while let Ok(mut req) = rx.recv() {
+            while let Ok(first) = rx.recv() {
+                let mut drained = Vec::new();
                 while let Ok(newer) = rx.try_recv() {
-                    req = newer;
+                    drained.push(newer);
                 }
+                let req = coalesce_probe_batch(first, drained);
 
                 match req.kind {
                     ProbeKind::PreCapture => match req.surface {
@@ -1465,6 +1801,7 @@ pub fn spawn_uia_worker(
                                 target,
                                 tray_icon_name: None,
                                 pre_existing_hwnds: Vec::new(),
+                                unresponsive: false,
                             });
                         }
                         ClickSurface::TrayOverflow => {
@@ -1483,6 +1820,36 @@ pub fn spawn_uia_worker(
                                 target: None,
                                 tray_icon_name: icon_name,
                                 pre_existing_hwnds: req.pre_existing_hwnds,
+                                unresponsive: false,
+                            });
+                        }
+                        ClickSurface::WindowCloseButton => {
+                            let target_hwnd =
+                                HWND(req.taskbar_hwnd as *mut std::ffi::c_void);
+                            let (target, unresponsive) = match verify_window_close_click(
+                                target_hwnd,
+                                req.click_x,
+                                req.click_y,
+                            ) {
+                                Some(is_unresponsive) => (
+                                    resolve_window_close_target(
+                                        target_hwnd,
+                                        &mut desc_cache,
+                                        self_pid,
+                                    ),
+                                    is_unresponsive,
+                                ),
+                                None => (None, false),
+                            };
+                            cached = Some(CachedPreCapture {
+                                surface: ClickSurface::WindowCloseButton,
+                                x: req.click_x,
+                                y: req.click_y,
+                                captured_at: Instant::now(),
+                                target,
+                                tray_icon_name: None,
+                                pre_existing_hwnds: req.pre_existing_hwnds,
+                                unresponsive,
                             });
                         }
                     },
@@ -1710,6 +2077,111 @@ pub fn spawn_uia_worker(
                                     });
                                 }
                             }
+                            ClickSurface::WindowCloseButton => {
+                                let reused = cached.take().and_then(|c| {
+                                    let same_surface = c.surface == ClickSurface::WindowCloseButton;
+                                    let near = (c.x - req.click_x).abs() <= 40
+                                        && (c.y - req.click_y).abs() <= 40;
+                                    let fresh =
+                                        c.captured_at.elapsed() <= Duration::from_millis(2500);
+                                    if same_surface && near && fresh {
+                                        Some((c.target, c.pre_existing_hwnds, c.unresponsive))
+                                    } else {
+                                        None
+                                    }
+                                });
+
+                                let target_hwnd =
+                                    HWND(req.taskbar_hwnd as *mut std::ffi::c_void);
+                                let (target, pre_hwnds, unresponsive) = match reused {
+                                    Some((t, hwnds, is_unresponsive)) => {
+                                        let h = if hwnds.is_empty() {
+                                            req.pre_existing_hwnds.clone()
+                                        } else {
+                                            hwnds
+                                        };
+                                        (t, h, is_unresponsive)
+                                    }
+                                    None => {
+                                        let (t, is_unresponsive) = match verify_window_close_click(
+                                            target_hwnd,
+                                            req.click_x,
+                                            req.click_y,
+                                        ) {
+                                            Some(is_unresponsive) => (
+                                                resolve_window_close_target(
+                                                    target_hwnd,
+                                                    &mut desc_cache,
+                                                    self_pid,
+                                                ),
+                                                is_unresponsive,
+                                            ),
+                                            None => (None, false),
+                                        };
+                                        (t, req.pre_existing_hwnds.clone(), is_unresponsive)
+                                    }
+                                };
+
+                                let mut jump_list: Option<(isize, Rect)> = None;
+                                let mut watch_hwnd: Option<isize> = None;
+                                let mut popup_is_menu = false;
+                                let mut close_hung = false;
+
+                                if target.is_some() {
+                                    close_hung = unresponsive
+                                        || unsafe { IsHungAppWindow(target_hwnd) }.as_bool();
+                                    if !close_hung {
+                                        let deadline =
+                                            Instant::now() + Duration::from_millis(140);
+                                        loop {
+                                            if req.req_id != latest_req_id.load(Ordering::Acquire) {
+                                                break;
+                                            }
+                                            if let Some(found) = find_close_button_system_menu(
+                                                req.click_x,
+                                                req.click_y,
+                                                req.taskbar_hwnd,
+                                                req.ignore_hwnd,
+                                                &pre_hwnds,
+                                            ) {
+                                                jump_list = Some(found);
+                                                break;
+                                            }
+                                            if Instant::now() >= deadline {
+                                                break;
+                                            }
+                                            thread::sleep(Duration::from_millis(20));
+                                        }
+                                    }
+                                    if let Some((menu_hwnd, _)) = jump_list {
+                                        watch_hwnd = Some(menu_hwnd);
+                                        popup_is_menu = true;
+                                    } else {
+                                        watch_hwnd = Some(req.taskbar_hwnd);
+                                        popup_is_menu = false;
+                                    }
+                                }
+
+                                if req.req_id == latest_req_id.load(Ordering::Acquire) {
+                                    if let Some(ref t) = target {
+                                        log_line(&format!(
+                                            "close_btn ok pids={:?} hung={close_hung} menu={:?} title={}",
+                                            t.root_pids, jump_list, t.display_name
+                                        ));
+                                    }
+                                    on_result(ProbeResult {
+                                        req_id: req.req_id,
+                                        surface: ClickSurface::WindowCloseButton,
+                                        click_x: req.click_x,
+                                        click_y: req.click_y,
+                                        taskbar_rect: req.taskbar_rect,
+                                        target,
+                                        jump_list,
+                                        watch_hwnd,
+                                        popup_is_menu,
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -1751,5 +2223,58 @@ mod tests {
         let [near, far] = jump_list_probe_points(-1159, 24, top_bar, monitor, 144);
         assert_eq!((near.x, near.y), (-1159, 84));
         assert_eq!((far.x, far.y), (-1159, 156));
+    }
+
+    fn make_req(kind: ProbeKind, req_id: u64, click_x: i32) -> ProbeRequest {
+        ProbeRequest {
+            kind,
+            req_id,
+            surface: ClickSurface::WindowCloseButton,
+            click_x,
+            click_y: 96,
+            taskbar_hwnd: 1,
+            taskbar_rect: Rect {
+                left: 377,
+                top: 80,
+                right: 423,
+                bottom: 118,
+            },
+            ignore_hwnd: 0,
+            pre_existing_hwnds: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn coalesce_probe_batch_preserves_show_on_release_over_stray_pre_capture() {
+        let picked = coalesce_probe_batch(
+            make_req(ProbeKind::ShowOnRelease, 1, 403),
+            [make_req(ProbeKind::PreCapture, 0, 403)],
+        );
+        assert_eq!(picked.kind, ProbeKind::ShowOnRelease);
+        assert_eq!(picked.req_id, 1);
+
+        let picked = coalesce_probe_batch(
+            make_req(ProbeKind::PreCapture, 0, 403),
+            [make_req(ProbeKind::ShowOnRelease, 2, 403)],
+        );
+        assert_eq!(picked.kind, ProbeKind::ShowOnRelease);
+        assert_eq!(picked.req_id, 2);
+
+        let picked = coalesce_probe_batch(
+            make_req(ProbeKind::ShowOnRelease, 1, 403),
+            [
+                make_req(ProbeKind::ShowOnRelease, 3, 403),
+                make_req(ProbeKind::PreCapture, 0, 403),
+            ],
+        );
+        assert_eq!(picked.kind, ProbeKind::ShowOnRelease);
+        assert_eq!(picked.req_id, 3);
+
+        let picked = coalesce_probe_batch(
+            make_req(ProbeKind::PreCapture, 0, 10),
+            [make_req(ProbeKind::PreCapture, 0, 20)],
+        );
+        assert_eq!(picked.kind, ProbeKind::PreCapture);
+        assert_eq!(picked.click_x, 20);
     }
 }

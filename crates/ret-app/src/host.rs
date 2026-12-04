@@ -9,7 +9,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ret_core::i18n::{format_end_task, Language};
-use ret_core::overlay_state::{compute_docked_rect, compute_tray_docked_rect, OverlayState, Rect};
+use ret_core::overlay_state::{
+    compute_close_button_docked_rect, compute_docked_rect, compute_tray_docked_rect, OverlayState,
+    Rect,
+};
 use serde::Serialize;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
@@ -41,8 +44,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetWindowLongPtrW, IsWindow,
-    IsWindowVisible, KillTimer, LoadIconW, MsgWaitForMultipleObjects, PeekMessageW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetWindowLongPtrW, IsIconic,
+    IsWindow, IsWindowVisible, KillTimer, LoadIconW, MsgWaitForMultipleObjects, PeekMessageW,
     PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, GWLP_USERDATA, HICON, ICONINFO,
     IDI_APPLICATION, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
@@ -543,16 +546,21 @@ unsafe extern "system" fn host_wnd_proc(
                     ctx.dismiss_overlay(hwnd, "rdown_outside");
                 }
             }
-            if let Some((surface, tb_hwnd, tb_rect)) = find_click_surface(x, y) {
+            let overlay_raw = ctx.overlay.hwnd().0 as isize;
+            if let Some((surface, tb_hwnd, tb_rect)) = find_click_surface(x, y, overlay_raw) {
                 log_line(&format!(
                     "rdown surface={surface:?} ({x},{y}) hwnd=0x{tb_hwnd:X} rect=({},{},{},{})",
                     tb_rect.left, tb_rect.top, tb_rect.right, tb_rect.bottom
                 ));
-                let pre_existing_hwnds = if surface == ClickSurface::TrayOverflow {
+                let needs_snapshot = matches!(
+                    surface,
+                    ClickSurface::TrayOverflow | ClickSurface::WindowCloseButton
+                );
+                let pre_existing_hwnds = if needs_snapshot {
                     ctx.last_rdown_tb
                         .as_ref()
                         .filter(|p| {
-                            p.surface == ClickSurface::TrayOverflow
+                            p.surface == surface
                                 && p.at.elapsed() < Duration::from_millis(150)
                                 && (p.x - x).abs() <= 20
                                 && (p.y - y).abs() <= 20
@@ -579,7 +587,7 @@ unsafe extern "system" fn host_wnd_proc(
                     click_y: y,
                     taskbar_hwnd: tb_hwnd,
                     taskbar_rect: tb_rect,
-                    ignore_hwnd: ctx.overlay.hwnd().0 as isize,
+                    ignore_hwnd: overlay_raw,
                     pre_existing_hwnds,
                 });
             } else {
@@ -603,12 +611,18 @@ unsafe extern "system" fn host_wnd_proc(
                 }
             });
 
-            if let Some((surface, tb_hwnd, tb_rect)) = find_click_surface(x, y).or(rdown_fallback) {
-                let pre_existing_hwnds = if surface == ClickSurface::TrayOverflow {
+            let overlay_raw = ctx.overlay.hwnd().0 as isize;
+            if let Some((surface, tb_hwnd, tb_rect)) =
+                find_click_surface(x, y, overlay_raw).or(rdown_fallback)
+            {
+                let needs_snapshot = matches!(
+                    surface,
+                    ClickSurface::TrayOverflow | ClickSurface::WindowCloseButton
+                );
+                let pre_existing_hwnds = if needs_snapshot {
                     pre.as_ref()
                         .filter(|p| {
-                            p.surface == ClickSurface::TrayOverflow
-                                && p.at.elapsed() <= Duration::from_millis(2500)
+                            p.surface == surface && p.at.elapsed() <= Duration::from_millis(2500)
                         })
                         .map(|p| p.pre_existing_hwnds.clone())
                         .unwrap_or_else(snapshot_visible_top_level_hwnds)
@@ -625,7 +639,7 @@ unsafe extern "system" fn host_wnd_proc(
                     click_y: y,
                     taskbar_hwnd: tb_hwnd,
                     taskbar_rect: tb_rect,
-                    ignore_hwnd: ctx.overlay.hwnd().0 as isize,
+                    ignore_hwnd: overlay_raw,
                     pre_existing_hwnds,
                 });
             } else {
@@ -701,6 +715,13 @@ unsafe extern "system" fn host_wnd_proc(
                     dpi,
                     label_w,
                 ),
+                ClickSurface::WindowCloseButton => compute_close_button_docked_rect(
+                    res.taskbar_rect,
+                    jl_rect,
+                    mon,
+                    dpi,
+                    label_w,
+                ),
             };
 
             if ctx
@@ -772,11 +793,16 @@ unsafe extern "system" fn host_wnd_proc(
                                 && overlay_rect.contains(pt.x, pt.y);
                         if past_grace && !press_grace && !lbtn_down_on_overlay {
                             let jh = HWND(*jl as *mut std::ffi::c_void);
+                            let watching_target_window = ctx.shown_meta.as_ref().is_some_and(|m| {
+                                m.surface == ClickSurface::WindowCloseButton && !m.popup_is_menu
+                            });
                             if !IsWindow(jh).as_bool()
                                 || !IsWindowVisible(jh).as_bool()
                                 || is_window_cloaked(jh)
                             {
                                 hide_reason = Some("jl_closed");
+                            } else if watching_target_window && IsIconic(jh).as_bool() {
+                                hide_reason = Some("target_minimized");
                             }
                         }
                     } else if !esc_down {

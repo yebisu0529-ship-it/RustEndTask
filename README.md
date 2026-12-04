@@ -6,11 +6,11 @@
 
 **English** | [日本語](README.ja.md)
 
-Right-click any running app icon on the Windows 10 or Windows 11 taskbar or inside the Hidden Icons overflow flyout and click **End task** immediately to force-kill its process tree without opening Task Manager.
+Right-click any running app icon on the Windows 10 or Windows 11 taskbar, inside the Hidden Icons overflow flyout, or right-click an open window's top-right Close (`×`) button and click **End task** immediately to force-kill its process tree without opening Task Manager.
 
 - **One-command PowerShell install:** downloads from GitHub Releases and verifies `SHA256SUMS.txt` before installing.
 - **Works on Windows 10 and Windows 11:** runs without DLL injection or restarting `explorer.exe`.
-- **Native menus stay intact:** `ret-host.exe` docks a Fluent-styled, dark/light-theme-aware **End task** bar directly above or beside the native Windows Jump List or Hidden Icons tray context menu.
+- **Native menus stay intact:** `ret-host.exe` docks a Fluent-styled, dark/light-theme-aware **End task** bar beside or above the native Jump List, Hidden Icons tray menu, or a window's Close (`×`) button (including hung/unresponsive windows).
 - **Automatic Windows UI language detection (30 locales):** displays **タスクを終了** on Japanese Windows, **End task** on English Windows, **结束任务** / **結束工作** on Chinese, **작업 끝내기** on Korean, and other Task Manager localizations automatically.
 - **System tray controls:** right-click or left-click the tray icon to pause/resume monitoring, toggle Windows startup autorun, or exit `ret-host.exe`.
 - **Safe process-tree termination:** terminates target apps children-first (`TerminateProcess`), shields critical Windows processes (`explorer.exe`, `dwm.exe`, `csrss.exe`, `winlogon.exe`, etc.), and triggers UAC (`runas`) when terminating a process fails with `ERROR_ACCESS_DENIED` (for example, an elevated app).
@@ -46,7 +46,7 @@ This downloads the latest release ZIP from GitHub Releases, verifies its SHA-256
 - `-NoStartup`: skip registering Windows startup autorun
 - `-NoPath`: skip adding `%LOCALAPPDATA%\RustEndTask\bin` to user `PATH`
 - `-NoStart`: install files without starting `ret-host.exe`
-- `-Version v0.1.5`: install a specific release tag
+- `-Version v0.1.6`: install a specific release tag
 - `-InstallDir <Path>`: override install location (default `%LOCALAPPDATA%\RustEndTask`)
 - `-Uninstall`: uninstall from `-InstallDir` (or default `%LOCALAPPDATA%\RustEndTask`)
 
@@ -100,17 +100,17 @@ ret probe-taskbar [--json]
 ## How It Works
 
 1. A zero-allocation `WH_MOUSE_LL` hook passes `WM_MOUSEMOVE` straight through and posts `WM_RBUTTONDOWN` / `WM_RBUTTONUP` coordinates to the hidden host window.
-2. When a right-click lands on `Shell_TrayWnd` or `Shell_SecondaryTrayWnd`, a dedicated `COINIT_MULTITHREADED` UI Automation worker inspects the clicked taskbar button on press (with a Windows 11 XAML descendant hit-test fallback) and matches it across 5 tiers (`ExactAumid`, `ExactExePath`, `ExeStemOrAumidToken`, `TitleOrDescriptionExact`, `TitleOrDescriptionContains`), unwrapping `ApplicationFrameHost.exe` for UWP/Store apps. When a right-click lands inside the Hidden Icons overflow flyout (`TopLevelWindowForOverflowXamlIsland` / `NotifyIconOverflowWindow`), it matches the tray context menu's owning PID directly (or falls back to safe tray tooltip matching if no popup opens).
+2. When a right-click lands on `Shell_TrayWnd` or `Shell_SecondaryTrayWnd`, a dedicated `COINIT_MULTITHREADED` UI Automation worker inspects the clicked taskbar button on press (with a Windows 11 XAML descendant hit-test fallback) and matches it across 5 tiers (`ExactAumid`, `ExactExePath`, `ExeStemOrAumidToken`, `TitleOrDescriptionExact`, `TitleOrDescriptionContains`), unwrapping `ApplicationFrameHost.exe` for UWP/Store apps (and matching shell-cloaked running UWP windows cleanly). When a right-click lands inside the Hidden Icons overflow flyout (`TopLevelWindowForOverflowXamlIsland` / `NotifyIconOverflowWindow`), it matches the tray context menu's owning PID directly (or falls back to safe tray tooltip matching if no popup opens). When a right-click lands on an open non-protected window's top-right Close (`×`) button (`DWMWA_EXTENDED_FRAME_BOUNDS` + `WM_NCHITTEST` verification, with hung-window support via `IsHungAppWindow` / `SMTO_ABORTIFHUNG`), it targets that window's process tree directly (while ignoring Minimize/Maximize/client areas).
 3. Non-running pinned shortcuts, Start/Search/Widgets/clock/main tray controls, and protected shell processes (including `explorer.exe` and `ret-host.exe`) are ignored so the action bar only appears for killable running apps.
 4. While the native Jump List or tray context menu opens, `ret-host.exe` locates the popup (including Windows 11 `ShellExperienceHost` Jump Lists via screen-coordinate window probing), reads monitor DPI and dark/light personalization settings, and docks a `WS_EX_NOACTIVATE` Fluent bar directly above or beside the menu without stealing focus.
 5. Clicking the bar dismisses the popup menu cleanly and terminates the matched process tree children-first with process-creation-time guards against PID reuse.
 
 ## Footprint
 
-Approximate `v0.1.5` release binary sizes (`lto = "fat"`, `codegen-units = 1`, `opt-level = 3`, `strip = true`):
+Approximate `v0.1.6` release binary sizes (`lto = "fat"`, `codegen-units = 1`, `opt-level = 3`, `strip = true`):
 
-- `ret-host.exe` (resident tray & hook daemon): `~490 KiB`
-- `ret.exe` (CLI & installer): `~1.16 MiB`
+- `ret-host.exe` (resident tray & hook daemon): `~510 KiB`
+- `ret.exe` (CLI & installer): `~1.18 MiB`
 
 ## License
 

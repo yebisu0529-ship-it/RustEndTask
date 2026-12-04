@@ -6,11 +6,11 @@
 
 [English](README.md) | **日本語**
 
-Windows 10 / 11 のタスクバー上のアプリアイコンや「**隠れたインジケーター**」内の常駐アイコンを右クリックして「**タスクを終了**」をクリックするだけで、タスクマネージャーを開かずにプロセスツリーを即座に強制終了できる軽量な Rust 製常駐ツールです。
+Windows 10 / 11 のタスクバー上のアプリアイコン、「**隠れたインジケーター**」内の常駐アイコン、または開いているウィンドウ右上の閉じる（`×`）ボタンを右クリックして「**タスクを終了**」をクリックするだけで、タスクマネージャーを開かずにプロセスツリーを即座に強制終了できる軽量な Rust 製常駐ツールです。
 
 - **PowerShell コマンド一発で導入完了:** GitHub Releases から取得し、`SHA256SUMS.txt` で SHA-256 を自動検証して即稼働します。
 - **Windows 10 / 11 両対応・DLL インジェクション不要:** `explorer.exe` を書き換えたり再起動したりせず安全に動作します。
-- **標準右クリックメニューをそのまま保持:** Windows 標準の Jump List や隠れたインジケーター内アプリのコンテキストメニューのすぐ上（または横）に、OS のダーク / ライトテーマに追従する Fluent 風「タスクを終了」バーを即座にドッキング表示します。
+- **標準右クリックメニューをそのまま保持:** Windows 標準の Jump List・隠れたインジケーター内メニュー・ウィンドウ右上の `×` ボタン（フリーズ中の応答なしウィンドウにも対応）の近くに、OS のダーク / ライトテーマに追従する Fluent 風「タスクを終了」バーを即座に表示します。
 - **Windows の表示言語へ自動追従（全 30 ロケール対応）:** `ja-JP` なら「タスクを終了」、`en-US` なら「End task」、簡体字中国語「结束任务」、繁体字中国語「結束工作」、韓国語「작업 끝내기」など全 30 ロケールへ自動対応します。
 - **タスクトレイメニュー操作:** トレイアイコンから監視の一時停止 / 再開や Windows 起動時の自動実行オン / オフを切り替えたり、常駐を終了したりできます。
 - **安全なプロセスツリー強制終了:** 子プロセスから順に `TerminateProcess` で終了し、`explorer.exe` / `dwm.exe` 等のシステム重要プロセスは確実に保護します。プロセスの終了が `ERROR_ACCESS_DENIED` で拒否された場合（管理者権限アプリなど）にのみ UAC (`runas`) を起動します。
@@ -46,7 +46,7 @@ irm https://raw.githubusercontent.com/yebisu0529-ship-it/RustEndTask/main/instal
 - `-NoStartup`: Windows 起動時の自動実行登録をスキップ
 - `-NoPath`: ユーザー `PATH` への追加をスキップ
 - `-NoStart`: ファイル配置のみ行い常駐プロセスを起動しない
-- `-Version v0.1.5`: 指定バージョンのリリースを導入
+- `-Version v0.1.6`: 指定バージョンのリリースを導入
 - `-InstallDir <Path>`: インストール先ディレクトリを変更（既定: `%LOCALAPPDATA%\RustEndTask`）
 - `-Uninstall`: `-InstallDir`（または既定先）からアンインストール
 
@@ -100,17 +100,17 @@ ret probe-taskbar [--json]
 ## 仕組み
 
 1. `WH_MOUSE_LL` フックが `WM_MOUSEMOVE` をメモリ確保なしで素通ししつつ、`WM_RBUTTONDOWN` / `WM_RBUTTONUP` 座標だけをバックグラウンドのホストウィンドウへ通知します。
-2. タスクバー（`Shell_TrayWnd` / `Shell_SecondaryTrayWnd`）上の右クリックを検知すると、専用スレッドの UI Automation ワーカーが押下時点でボタン情報を取得し（Windows 11 XAML アイランドのコンテナ判定時は子孫要素ヒットテストへ自動フォールバック）、実行中ウィンドウ群を 5 段階で照合して UWP アプリ（`ApplicationFrameHost.exe`）の実プロセス PID も特定します。「隠れたインジケーター」（`TopLevelWindowForOverflowXamlIsland` / `NotifyIconOverflowWindow`）内での右クリック時は、開いたトレイコンテキストメニューの所有 PID（メニューが出ない場合は安全なツールチップ照合フォールバック）から対象プロセスを特定します。
+2. タスクバー（`Shell_TrayWnd` / `Shell_SecondaryTrayWnd`）上の右クリックを検知すると、専用スレッドの UI Automation ワーカーが押下時点でボタン情報を取得し（Windows 11 XAML アイランドのコンテナ判定時は子孫要素ヒットテストへ自動フォールバック）、実行中ウィンドウ群を 5 段階で照合して UWP アプリ（`ApplicationFrameHost.exe` や shell cloaked な実行中 UWP）の実プロセス PID も特定します。「隠れたインジケーター」（`TopLevelWindowForOverflowXamlIsland` / `NotifyIconOverflowWindow`）内での右クリック時は、開いたトレイコンテキストメニューの所有 PID（メニューが出ない場合は安全なツールチップ照合フォールバック）から対象プロセスを特定します。さらに通常アプリの右上閉じる（`×`）ボタン上（`DWMWA_EXTENDED_FRAME_BOUNDS` + `WM_NCHITTEST`、応答なしアプリは `IsHungAppWindow` / `SMTO_ABORTIFHUNG`）の右クリックでは、最大化・最小化・クライアント領域を除外したうえで対象ウィンドウのプロセスを直接選択します。
 3. 未起動のピン留めアイコン、スタート / 検索 / ウィジェット / メイントレイ領域、`explorer.exe` や `ret-host.exe` などのシステム保護プロセスにはバーを表示しません。
 4. Windows 標準の右クリックメニューやトレイメニューの位置（Windows 11 の `ShellExperienceHost` Jump List も座標ベースのウィンドウ探索で検出）とモニター DPI・個人用設定（ダーク / ライトモード）を自動取得し、フォーカスを奪わない（`WS_EX_NOACTIVATE`）ボタンバーを直上または横にドッキング表示します。
 5. ボタンをクリックするとメニューを閉じたうえで、PID 再利用防止の生成時刻チェック付きで子プロセスから順にプロセスツリーを強制終了します。
 
 ## バイナリサイズ
 
-`v0.1.5` リリースバイナリの目安サイズ（`lto = "fat"`, `codegen-units = 1`, `opt-level = 3`, `strip = true`）:
+`v0.1.6` リリースバイナリの目安サイズ（`lto = "fat"`, `codegen-units = 1`, `opt-level = 3`, `strip = true`）:
 
-- `ret-host.exe` (常駐トレイ / フック本体): `約 490 KiB`
-- `ret.exe` (CLI / インストーラー): `約 1.16 MiB`
+- `ret-host.exe` (常駐トレイ / フック本体): `約 510 KiB`
+- `ret.exe` (CLI / インストーラー): `約 1.18 MiB`
 
 ## ライセンス
 

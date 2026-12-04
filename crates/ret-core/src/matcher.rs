@@ -32,6 +32,7 @@ pub enum MatchTier {
     TrayPopupOwner,
     TrayTooltipExact,
     TrayTooltipPrefix,
+    WindowCloseButton,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

@@ -211,6 +211,130 @@ pub fn compute_docked_rect(
     }
 }
 
+pub fn compute_close_button_rect(
+    visible_frame: Rect,
+    caption_button_bounds: Option<Rect>,
+    dpi: u32,
+    is_rtl: bool,
+) -> Rect {
+    let default_w = scale_px(46, dpi);
+    let default_h = scale_px(38, dpi);
+
+    let (raw_w, raw_h) = match caption_button_bounds {
+        Some(cb) if cb.width() >= scale_px(24, dpi) && cb.height() >= scale_px(16, dpi) => (
+            default_w.min(cb.width()),
+            default_h.max(cb.height()).min(scale_px(48, dpi)),
+        ),
+        _ => (default_w, default_h),
+    };
+
+    let width = raw_w.min(visible_frame.width()).max(1);
+    let height = raw_h.min(visible_frame.height()).max(1);
+    let top = visible_frame.top;
+    let bottom = top + height;
+
+    if is_rtl {
+        Rect {
+            left: visible_frame.left,
+            top,
+            right: visible_frame.left + width,
+            bottom,
+        }
+    } else {
+        Rect {
+            left: visible_frame.right - width,
+            top,
+            right: visible_frame.right,
+            bottom,
+        }
+    }
+}
+
+pub fn compute_close_button_docked_rect(
+    close_rect: Rect,
+    menu_rect: Option<Rect>,
+    monitor_rect: Rect,
+    dpi: u32,
+    label_width_px: i32,
+) -> Rect {
+    let height = scale_px(40, dpi);
+    let gap = scale_px(6, dpi);
+    let min_width = label_width_px.max(scale_px(196, dpi));
+    let mon_w = monitor_rect.width().max(min_width);
+
+    if let Some(mr) = menu_rect {
+        let above = mr.top - gap - height;
+        if above >= monitor_rect.top {
+            let width = mr.width().max(min_width).min(mon_w);
+            let left = mr
+                .left
+                .clamp(monitor_rect.left, (monitor_rect.right - width).max(monitor_rect.left));
+            let top = above.clamp(
+                monitor_rect.top,
+                (monitor_rect.bottom - height).max(monitor_rect.top),
+            );
+            return Rect {
+                left,
+                top,
+                right: left + width,
+                bottom: top + height,
+            };
+        }
+
+        let side_w = min_width.min(mon_w);
+        let beside_left = mr.left - gap - side_w;
+        if beside_left >= monitor_rect.left {
+            let top = mr.top.clamp(
+                monitor_rect.top,
+                (monitor_rect.bottom - height).max(monitor_rect.top),
+            );
+            return Rect {
+                left: beside_left,
+                top,
+                right: beside_left + side_w,
+                bottom: top + height,
+            };
+        }
+
+        let width = mr.width().max(min_width).min(mon_w);
+        let left = mr
+            .left
+            .clamp(monitor_rect.left, (monitor_rect.right - width).max(monitor_rect.left));
+        let top = (mr.bottom + gap).clamp(
+            monitor_rect.top,
+            (monitor_rect.bottom - height).max(monitor_rect.top),
+        );
+        return Rect {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        };
+    }
+
+    let width = min_width.min(mon_w);
+    let left = (close_rect.right - width)
+        .clamp(monitor_rect.left, (monitor_rect.right - width).max(monitor_rect.left));
+    let below = close_rect.bottom + gap;
+    let above = close_rect.top - gap - height;
+    let top = if below + height <= monitor_rect.bottom {
+        below
+    } else {
+        above
+    }
+    .clamp(
+        monitor_rect.top,
+        (monitor_rect.bottom - height).max(monitor_rect.top),
+    );
+
+    Rect {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
 pub fn compute_tray_docked_rect(
     click_x: i32,
     popup_rect: Option<Rect>,
@@ -398,5 +522,111 @@ mod tests {
         };
         let flipped = compute_tray_docked_rect(2100, Some(high_popup), overflow, mon, 96, 170);
         assert_eq!(flipped.top, 140 + 6);
+    }
+
+    #[test]
+    fn computes_close_button_rects_and_docks_around_close_or_menu() {
+        let mon = Rect {
+            left: 2560,
+            top: 0,
+            right: 5120,
+            bottom: 1552,
+        };
+        // Maximized Chrome extended frame + caption button group (2421,0,2567,30)
+        let chrome_frame = Rect {
+            left: 2560,
+            top: 0,
+            right: 5120,
+            bottom: 1552,
+        };
+        let chrome_caption = Rect {
+            left: 2421,
+            top: 0,
+            right: 2567,
+            bottom: 30,
+        };
+        let chrome_close =
+            compute_close_button_rect(chrome_frame, Some(chrome_caption), 96, false);
+        assert_eq!(
+            chrome_close,
+            Rect {
+                left: 5074,
+                top: 0,
+                right: 5120,
+                bottom: 38,
+            }
+        );
+        assert!(chrome_close.contains(5100, 16));
+
+        // Windowed WinForms extended frame + caption group
+        let wf_frame = Rect {
+            left: 87,
+            top: 80,
+            right: 373,
+            bottom: 373,
+        };
+        let wf_caption = Rect {
+            left: 147,
+            top: 0,
+            right: 293,
+            bottom: 30,
+        };
+        let wf_close = compute_close_button_rect(wf_frame, Some(wf_caption), 96, false);
+        assert_eq!(
+            wf_close,
+            Rect {
+                left: 327,
+                top: 80,
+                right: 373,
+                bottom: 118,
+            }
+        );
+        assert!(wf_close.contains(353, 96));
+        assert!(!wf_close.contains(373 - 66, 96));
+
+        // RTL window places Close on top-left edge
+        let rtl_close = compute_close_button_rect(wf_frame, Some(wf_caption), 96, true);
+        assert_eq!(rtl_close.left, 87);
+        assert_eq!(rtl_close.right, 87 + 46);
+
+        // No system menu -> docks directly below close button, right-aligned
+        let docked_below = compute_close_button_docked_rect(chrome_close, None, mon, 96, 170);
+        assert_eq!(docked_below.right, 5120);
+        assert_eq!(docked_below.top, 38 + 6);
+        assert_eq!(docked_below.height(), 40);
+
+        // System menu near top edge with insufficient space above -> docks to the left of menu
+        let top_menu = Rect {
+            left: 4900,
+            top: 20,
+            right: 5100,
+            bottom: 220,
+        };
+        let docked_left =
+            compute_close_button_docked_rect(chrome_close, Some(top_menu), mon, 96, 170);
+        assert_eq!(docked_left.right, 4900 - 6);
+        assert_eq!(docked_left.top, 20);
+
+        // System menu lower on monitor -> docks cleanly above menu
+        let low_menu = Rect {
+            left: 4900,
+            top: 200,
+            right: 5100,
+            bottom: 400,
+        };
+        let docked_above =
+            compute_close_button_docked_rect(chrome_close, Some(low_menu), mon, 96, 170);
+        assert_eq!(docked_above.left, 4900);
+        assert_eq!(docked_above.bottom, 200 - 6);
+
+        // Close button near monitor bottom without menu -> flips above close rect
+        let bottom_close = Rect {
+            left: 5074,
+            top: 1500,
+            right: 5120,
+            bottom: 1538,
+        };
+        let flipped = compute_close_button_docked_rect(bottom_close, None, mon, 96, 170);
+        assert_eq!(flipped.bottom, 1500 - 6);
     }
 }
